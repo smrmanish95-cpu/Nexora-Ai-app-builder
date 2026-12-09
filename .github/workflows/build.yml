@@ -122,9 +122,9 @@ jobs:
         shell: bash
         run: |
           if [ -f "package-lock.json" ]; then
-            npm ci --no-audit --no-fund
+            npm ci --no-audit --no-fund --legacy-peer-deps
           else
-            npm install --no-audit --no-fund
+            npm install --no-audit --no-fund --legacy-peer-deps
           fi
 
       - name: Prepare web assets for Android Capacitor
@@ -161,7 +161,7 @@ jobs:
           fi
 
           if [ ! -d "node_modules/@capacitor/android" ] || [ ! -d "node_modules/@capacitor/cli" ]; then
-            npm install --no-audit --no-fund @capacitor/core@^6.1.2 @capacitor/cli@^6.1.2 @capacitor/android@^6.1.2
+            npm install --no-audit --no-fund --legacy-peer-deps @capacitor/core@^6.1.2 @capacitor/cli@^6.1.2 @capacitor/android@^6.1.2
           fi
 
       - name: Sync Android Capacitor project & apply icon
@@ -293,7 +293,7 @@ jobs:
           EOF
 
             if [ ! -d "node_modules/electron" ] || [ ! -d "node_modules/electron-builder" ]; then
-              npm install --no-save --no-audit --no-fund electron@^32.2.0 electron-builder@^25.1.8
+              npm install --no-save --no-audit --no-fund --legacy-peer-deps electron@^32.2.0 electron-builder@^25.1.8
             fi
 
             npx electron-builder --config electron-builder.yml --win portable --publish never
