@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA AI Software Builder",
+  "description": "Dark futuristic AI software builder prototype with live HTML/CSS/JS code editing, real-time Desktop and Mobile preview, offline demo templates, and export tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

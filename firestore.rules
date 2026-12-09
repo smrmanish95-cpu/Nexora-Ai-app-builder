@@ -1,0 +1,536 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global Safety Net - default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Dynamic Admin verification: supports bootstrapped root admin, custom claim, /nexora_admins/{uid}, or /nexora_config/admin_allowlist
+    function isAdmin() {
+      return isVerifiedUser() && (
+        ('email' in request.auth.token && request.auth.token.email.lower() == 'mk9045280@gmail.com')
+        || request.auth.token.admin == true
+        || exists(/databases/$(database)/documents/nexora_admins/$(request.auth.uid))
+        || (
+          exists(/databases/$(database)/documents/nexora_config/admin_allowlist)
+          && 'email' in request.auth.token
+          && request.auth.token.email.lower() in get(/databases/$(database)/documents/nexora_config/admin_allowlist).data.emails
+        )
+      );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOwnerNotBlocked(userId) {
+      return !exists(/databases/$(database)/documents/nexora_users/$(userId))
+        || get(/databases/$(database)/documents/nexora_users/$(userId)).data.blocked == false;
+    }
+
+    // --- Entity Validation Blueprints (verbatim bounds from firebase-blueprint.json) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'role',
+          'plan',
+          'blocked',
+          'dailyGenerationsUsed',
+          'quotaDate'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'email',
+          'displayName',
+          'photoURL',
+          'emailVerified',
+          'role',
+          'plan',
+          'blocked',
+          'dailyGenerationsUsed',
+          'quotaDate',
+          'createdAtMs',
+          'lastActiveMs',
+          'createdAt',
+          'lastActiveAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() <= 254
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('emailVerified' in data) || data.emailVerified is bool)
+        && data.role in ['user', 'admin']
+        && data.plan in ['free', 'pro']
+        && data.blocked is bool
+        && data.dailyGenerationsUsed is int
+        && data.dailyGenerationsUsed >= 0
+        && data.dailyGenerationsUsed <= 100000
+        && data.quotaDate is string
+        && data.quotaDate.size() <= 10
+        && data.quotaDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && (!('createdAtMs' in data) || data.createdAtMs is number)
+        && (!('lastActiveMs' in data) || data.lastActiveMs is number);
+    }
+
+    function isValidCloudProject(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'name',
+          'platform',
+          'activeFile',
+          'files',
+          'metadata',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'name',
+          'platform',
+          'prompt',
+          'activeFile',
+          'files',
+          'metadata',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 160
+        && data.platform in ['Website', 'Android APK', 'Windows EXE']
+        && (!('prompt' in data) || (data.prompt is string && data.prompt.size() <= 20000))
+        && data.activeFile is string
+        && data.activeFile.size() >= 1
+        && data.activeFile.size() <= 200
+        && data.files is map
+        && data.files.size() <= 60
+        && data.metadata is map
+        && data.metadata.keys().hasAll(['platform', 'fileCount', 'bundleBytes', 'aiProvider', 'authorEmail'])
+        && data.metadata.keys().hasOnly(['platform', 'fileCount', 'bundleBytes', 'aiProvider', 'authorEmail'])
+        && data.metadata.platform in ['Website', 'Android APK', 'Windows EXE']
+        && data.metadata.fileCount is int
+        && data.metadata.fileCount >= 0
+        && data.metadata.fileCount <= 60
+        && data.metadata.bundleBytes is int
+        && data.metadata.bundleBytes >= 0
+        && data.metadata.aiProvider is string
+        && data.metadata.aiProvider.size() <= 40
+        && data.metadata.authorEmail is string
+        && data.metadata.authorEmail.size() <= 254
+        && data.updatedAt == request.time;
+    }
+
+    function isValidMasterConfig(data) {
+      return data.keys().hasAll([
+          'dailyFreeQuota',
+          'dailyProQuota',
+          'sharedFallbackEnabled',
+          'allowSharedFallbackForFree',
+          'allowSharedFallbackForPro',
+          'sharedFallbackProvider',
+          'sharedOpenrouterModel',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'dailyFreeQuota',
+          'dailyProQuota',
+          'sharedFallbackEnabled',
+          'allowSharedFallbackForFree',
+          'allowSharedFallbackForPro',
+          'sharedFallbackProvider',
+          'sharedOpenrouterModel',
+          'updatedAtMs',
+          'updatedByEmail',
+          'updatedAt'
+        ])
+        && data.dailyFreeQuota is int
+        && data.dailyFreeQuota >= 1
+        && data.dailyFreeQuota <= 10000
+        && data.dailyProQuota is int
+        && data.dailyProQuota >= 1
+        && data.dailyProQuota <= 100000
+        && data.sharedFallbackEnabled is bool
+        && data.allowSharedFallbackForFree is bool
+        && data.allowSharedFallbackForPro is bool
+        && data.sharedFallbackProvider in ['gemini', 'openai', 'openrouter']
+        && data.sharedOpenrouterModel is string
+        && data.sharedOpenrouterModel.size() >= 1
+        && data.sharedOpenrouterModel.size() <= 160
+        && (!('updatedAtMs' in data) || data.updatedAtMs is number)
+        && (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 120))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAdminAllowlist(data) {
+      return data.keys().hasAll(['emails', 'updatedAt'])
+        && data.keys().hasOnly(['emails', 'updatedByUid', 'updatedAt'])
+        && data.emails is list
+        && data.emails.size() >= 1
+        && data.emails.size() <= 50
+        && data.emails[0] is string
+        && data.emails[0].size() <= 254
+        && (!('updatedByUid' in data) || (data.updatedByUid is string && data.updatedByUid.size() <= 128))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidAdminUserRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() <= 254
+        && data.grantedAt == request.time;
+    }
+
+    function isValidPlatformAnalytics(data) {
+      return data.keys().hasAll(['updatedAt'])
+        && data.keys().hasOnly([
+          'totalProjects',
+          'apkBuilds',
+          'exeBuilds',
+          'zipExports',
+          'netlifyDeploys',
+          'vercelDeploys',
+          'aiGenerations',
+          'errorCount',
+          'updatedAtMs',
+          'updatedAt'
+        ])
+        && (!('totalProjects' in data) || (data.totalProjects is int && data.totalProjects >= 0))
+        && (!('apkBuilds' in data) || (data.apkBuilds is int && data.apkBuilds >= 0))
+        && (!('exeBuilds' in data) || (data.exeBuilds is int && data.exeBuilds >= 0))
+        && (!('zipExports' in data) || (data.zipExports is int && data.zipExports >= 0))
+        && (!('netlifyDeploys' in data) || (data.netlifyDeploys is int && data.netlifyDeploys >= 0))
+        && (!('vercelDeploys' in data) || (data.vercelDeploys is int && data.vercelDeploys >= 0))
+        && (!('aiGenerations' in data) || (data.aiGenerations is int && data.aiGenerations >= 0))
+        && (!('errorCount' in data) || (data.errorCount is int && data.errorCount >= 0))
+        && (!('updatedAtMs' in data) || data.updatedAtMs is number)
+        && data.updatedAt == request.time;
+    }
+
+    function isInitialAnalyticsCreateSafe(data) {
+      return data.keys().size() <= 4
+        && (!('totalProjects' in data) || data.totalProjects <= 1)
+        && (!('apkBuilds' in data) || data.apkBuilds <= 1)
+        && (!('exeBuilds' in data) || data.exeBuilds <= 1)
+        && (!('zipExports' in data) || data.zipExports <= 1)
+        && (!('netlifyDeploys' in data) || data.netlifyDeploys <= 1)
+        && (!('vercelDeploys' in data) || data.vercelDeploys <= 1)
+        && (!('aiGenerations' in data) || data.aiGenerations <= 1)
+        && (!('errorCount' in data) || data.errorCount <= 1);
+    }
+
+    function isCounterPlusOne(inc, ext, field) {
+      return !(field in inc.diff(ext).affectedKeys())
+        || inc[field] == ((field in ext ? ext[field] : 0) + 1);
+    }
+
+    function isSafeAnalyticsIncrement(inc, ext) {
+      return inc.diff(ext).affectedKeys().size() <= 3
+        && inc.diff(ext).affectedKeys().hasOnly([
+          'totalProjects',
+          'apkBuilds',
+          'exeBuilds',
+          'zipExports',
+          'netlifyDeploys',
+          'vercelDeploys',
+          'aiGenerations',
+          'errorCount',
+          'updatedAtMs',
+          'updatedAt'
+        ])
+        && isCounterPlusOne(inc, ext, 'totalProjects')
+        && isCounterPlusOne(inc, ext, 'apkBuilds')
+        && isCounterPlusOne(inc, ext, 'exeBuilds')
+        && isCounterPlusOne(inc, ext, 'zipExports')
+        && isCounterPlusOne(inc, ext, 'netlifyDeploys')
+        && isCounterPlusOne(inc, ext, 'vercelDeploys')
+        && isCounterPlusOne(inc, ext, 'aiGenerations')
+        && isCounterPlusOne(inc, ext, 'errorCount');
+    }
+
+    function isValidErrorLog(data) {
+      return data.keys().hasAll([
+          'source',
+          'title',
+          'message',
+          'userId',
+          'platform',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'source',
+          'title',
+          'message',
+          'userEmail',
+          'userId',
+          'platform',
+          'createdAtMs',
+          'createdAt'
+        ])
+        && data.source in ['ai', 'build', 'deploy', 'preview', 'auth', 'firestore']
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 140
+        && data.message is string
+        && data.message.size() <= 600
+        && (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 140))
+        && data.userId is string
+        && data.userId.size() <= 128
+        && data.userId == request.auth.uid
+        && data.platform is string
+        && data.platform.size() <= 40
+        && (!('createdAtMs' in data) || data.createdAtMs is number)
+        && data.createdAt == request.time;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User-owned Cloud Projects (unverified email signups allowed for own initial projects unless blocked)
+    match /users/{userId}/projects/{projectId} {
+      allow get: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+      allow list: if isOwner(userId) || isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(projectId)
+        && isOwner(userId)
+        && isOwnerNotBlocked(userId)
+        && isValidCloudProject(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(projectId)
+        && ((isOwner(userId) && isOwnerNotBlocked(userId)) || isAdmin())
+        && isValidCloudProject(incoming(), userId)
+        && incoming().uid == existing().uid
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'platform',
+          'prompt',
+          'activeFile',
+          'files',
+          'metadata',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+    }
+
+    // Admin collectionGroup read across all user projects
+    match /{path=**}/projects/{projectId} {
+      allow read: if isAdmin();
+    }
+
+    // 2. RBAC User Profiles (PII isolated; unverified signups can create/update basic own profile safely)
+    match /nexora_users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().lastActiveAt == request.time
+        && (
+          isAdmin() || (
+            isOwner(userId)
+            && incoming().role == 'user'
+            && incoming().plan == 'free'
+            && incoming().blocked == false
+            && incoming().dailyGenerationsUsed == 0
+            && (!('email' in request.auth.token) || incoming().email == request.auth.token.email.lower())
+            && (!('emailVerified' in incoming()) || incoming().emailVerified == request.auth.token.email_verified)
+          )
+        );
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && (!('createdAtMs' in existing()) || incoming().createdAtMs == existing().createdAtMs)
+        && (
+          // Tier 1: Admin RBAC management (plan, blocked, role)
+          (
+            isAdmin()
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'role',
+              'plan',
+              'blocked',
+              'updatedAt'
+            ])
+          )
+          // Tier 1b: Admin syncing their own profile activity
+          || (
+            isAdmin()
+            && isOwner(userId)
+            && incoming().lastActiveAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'email',
+              'displayName',
+              'photoURL',
+              'emailVerified',
+              'role',
+              'plan',
+              'quotaDate',
+              'dailyGenerationsUsed',
+              'lastActiveMs',
+              'lastActiveAt'
+            ])
+          )
+          // Tier 2: Owner profile & monotonic quota counter sync (blocked users locked out; role/plan/blocked immutable)
+          || (
+            isOwner(userId)
+            && existing().blocked == false
+            && incoming().lastActiveAt == request.time
+            && incoming().role == existing().role
+            && incoming().plan == existing().plan
+            && incoming().blocked == existing().blocked
+            && (!('emailVerified' in incoming()) || incoming().emailVerified == request.auth.token.email_verified)
+            && (
+              incoming().email == existing().email
+              || (isVerifiedUser() && 'email' in request.auth.token && incoming().email == request.auth.token.email.lower())
+            )
+            && (
+              (incoming().quotaDate != existing().quotaDate && incoming().dailyGenerationsUsed <= 1)
+              || (
+                incoming().quotaDate == existing().quotaDate
+                && incoming().dailyGenerationsUsed >= existing().dailyGenerationsUsed
+                && incoming().dailyGenerationsUsed <= existing().dailyGenerationsUsed + 1
+              )
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'email',
+              'displayName',
+              'photoURL',
+              'emailVerified',
+              'quotaDate',
+              'dailyGenerationsUsed',
+              'lastActiveMs',
+              'lastActiveAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 3. Dynamic Admin Directory & Allowlist (PII protected; Admin-only read/write)
+    match /nexora_admins/{userId} {
+      allow get: if isValidId(userId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(userId)
+        && isValidAdminUserRecord(incoming(), userId);
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /nexora_config/admin_allowlist {
+      allow get: if isAdmin();
+      allow create, update: if isAdmin() && isValidAdminAllowlist(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // 4. Global Master Quota & Shared Fallback Policy (no personal email PII stored)
+    match /nexora_config/{configId} {
+      allow get: if isValidId(configId) && configId == 'master' && isSignedIn();
+      allow create: if isAdmin()
+        && isValidId(configId)
+        && configId == 'master'
+        && isValidMasterConfig(incoming());
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && configId == 'master'
+        && isValidMasterConfig(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'dailyFreeQuota',
+          'dailyProQuota',
+          'sharedFallbackEnabled',
+          'allowSharedFallbackForFree',
+          'allowSharedFallbackForPro',
+          'sharedFallbackProvider',
+          'sharedOpenrouterModel',
+          'updatedAtMs',
+          'updatedByEmail',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(configId) && isAdmin();
+    }
+
+    // 5. Platform Analytics Counters (non-admin clients locked to +1 monotonic increments)
+    match /nexora_analytics/{metricDocId} {
+      allow get: if isValidId(metricDocId) && isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(metricDocId)
+        && metricDocId == 'platform'
+        && isValidPlatformAnalytics(incoming())
+        && (isAdmin() || (isOwnerNotBlocked(request.auth.uid) && isInitialAnalyticsCreateSafe(incoming())));
+      allow update: if isSignedIn()
+        && isValidId(metricDocId)
+        && metricDocId == 'platform'
+        && isValidPlatformAnalytics(incoming())
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalProjects',
+              'apkBuilds',
+              'exeBuilds',
+              'zipExports',
+              'netlifyDeploys',
+              'vercelDeploys',
+              'aiGenerations',
+              'errorCount',
+              'updatedAtMs',
+              'updatedAt'
+            ])
+          )
+          || (
+            isOwnerNotBlocked(request.auth.uid)
+            && isSafeAnalyticsIncrement(incoming(), existing())
+          )
+        );
+      allow delete: if isValidId(metricDocId) && isAdmin();
+    }
+
+    // 6. Append-Only Platform Error Logs
+    match /nexora_error_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isOwnerNotBlocked(request.auth.uid)
+        && isValidErrorLog(incoming());
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+  }
+}

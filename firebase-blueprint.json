@@ -1,0 +1,410 @@
+{
+  "entities": {
+    "NexoraUserProfile": {
+      "title": "NexoraUserProfile",
+      "description": "User RBAC profile, subscription plan, block status, and daily generation quota tracking.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth user UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Normalized lowercase user email address.",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "HTTPS profile avatar URL.",
+          "maxLength": 500
+        },
+        "emailVerified": {
+          "type": "boolean",
+          "description": "Mirrors Firebase Auth token email_verified status for UI diagnostics."
+        },
+        "role": {
+          "type": "string",
+          "description": "RBAC role assigned to the account.",
+          "enum": ["user", "admin"]
+        },
+        "plan": {
+          "type": "string",
+          "description": "Subscription tier controlling daily quotas.",
+          "enum": ["free", "pro"]
+        },
+        "blocked": {
+          "type": "boolean",
+          "description": "Whether the account is suspended by an administrator."
+        },
+        "dailyGenerationsUsed": {
+          "type": "integer",
+          "description": "Count of AI generations performed on quotaDate."
+        },
+        "quotaDate": {
+          "type": "string",
+          "description": "UTC date key in YYYY-MM-DD format.",
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "createdAtMs": {
+          "type": "number",
+          "description": "Client creation epoch milliseconds."
+        },
+        "lastActiveMs": {
+          "type": "number",
+          "description": "Last activity epoch milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest user activity."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when an admin last updated RBAC fields."
+        }
+      },
+      "required": ["uid", "email", "role", "plan", "blocked", "dailyGenerationsUsed", "quotaDate"]
+    },
+    "CloudProject": {
+      "title": "CloudProject",
+      "description": "Multi-file web, Android, or Windows software project saved by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Project title displayed in Cloud Projects.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "platform": {
+          "type": "string",
+          "description": "Target build platform.",
+          "enum": ["Website", "Android APK", "Windows EXE"]
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Latest AI generation prompt associated with the project.",
+          "maxLength": 20000
+        },
+        "activeFile": {
+          "type": "string",
+          "description": "Currently focused file path in the IDE.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "files": {
+          "type": "object",
+          "description": "Map of relative file paths to source code content."
+        },
+        "metadata": {
+          "type": "object",
+          "description": "Project summary metadata (platform, fileCount, bundleBytes, aiProvider, authorEmail)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was last updated."
+        }
+      },
+      "required": ["uid", "name", "platform", "activeFile", "files", "metadata", "updatedAt"]
+    },
+    "MasterAdminConfig": {
+      "title": "MasterAdminConfig",
+      "description": "Global daily quota limits and shared fallback policy controlled by administrators.",
+      "type": "object",
+      "properties": {
+        "dailyFreeQuota": {
+          "type": "integer",
+          "description": "Maximum AI generations per day for Free users."
+        },
+        "dailyProQuota": {
+          "type": "integer",
+          "description": "Maximum AI generations per day for Pro users."
+        },
+        "sharedFallbackEnabled": {
+          "type": "boolean",
+          "description": "Global toggle for shared server fallback key."
+        },
+        "allowSharedFallbackForFree": {
+          "type": "boolean",
+          "description": "Whether Free users can consume shared fallback credits."
+        },
+        "allowSharedFallbackForPro": {
+          "type": "boolean",
+          "description": "Whether Pro users can consume shared fallback credits."
+        },
+        "sharedFallbackProvider": {
+          "type": "string",
+          "description": "Provider used for shared fallback.",
+          "enum": ["gemini", "openai", "openrouter"]
+        },
+        "sharedOpenrouterModel": {
+          "type": "string",
+          "description": "Model slug when OpenRouter shared fallback is active.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Client timestamp of last master config update."
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "description": "Non-PII admin audit label or masked identifier.",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last master config update."
+        }
+      },
+      "required": [
+        "dailyFreeQuota",
+        "dailyProQuota",
+        "sharedFallbackEnabled",
+        "allowSharedFallbackForFree",
+        "allowSharedFallbackForPro",
+        "sharedFallbackProvider",
+        "sharedOpenrouterModel",
+        "updatedAt"
+      ]
+    },
+    "PlatformAnalytics": {
+      "title": "PlatformAnalytics",
+      "description": "Aggregated platform usage and build telemetry counters.",
+      "type": "object",
+      "properties": {
+        "totalProjects": {
+          "type": "integer",
+          "description": "Cumulative cloud projects created."
+        },
+        "apkBuilds": {
+          "type": "integer",
+          "description": "Cumulative Android APK project builds."
+        },
+        "exeBuilds": {
+          "type": "integer",
+          "description": "Cumulative Windows EXE project builds."
+        },
+        "zipExports": {
+          "type": "integer",
+          "description": "Cumulative website ZIP exports."
+        },
+        "netlifyDeploys": {
+          "type": "integer",
+          "description": "Cumulative Netlify site deployments."
+        },
+        "vercelDeploys": {
+          "type": "integer",
+          "description": "Cumulative Vercel deployments."
+        },
+        "aiGenerations": {
+          "type": "integer",
+          "description": "Cumulative successful AI generations."
+        },
+        "errorCount": {
+          "type": "integer",
+          "description": "Cumulative logged client/AI errors."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Last metric write epoch milliseconds."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last analytics update."
+        }
+      },
+      "required": ["updatedAt"]
+    },
+    "PlatformErrorLog": {
+      "title": "PlatformErrorLog",
+      "description": "Append-only runtime/build/AI error event log visible to administrators.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "description": "Subsystem that emitted the error.",
+          "enum": ["ai", "build", "deploy", "preview", "auth", "firestore"]
+        },
+        "title": {
+          "type": "string",
+          "description": "Short summary of the error.",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "message": {
+          "type": "string",
+          "description": "Truncated error message details.",
+          "maxLength": 600
+        },
+        "userEmail": {
+          "type": "string",
+          "description": "Email or anonymous marker associated with the event.",
+          "maxLength": 140
+        },
+        "userId": {
+          "type": "string",
+          "description": "Firebase UID of the user who encountered the error.",
+          "maxLength": 128
+        },
+        "platform": {
+          "type": "string",
+          "description": "Active target platform when error occurred.",
+          "maxLength": 40
+        },
+        "createdAtMs": {
+          "type": "number",
+          "description": "Client timestamp when logged."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when logged."
+        }
+      },
+      "required": ["source", "title", "message", "userId", "platform", "createdAt"]
+    },
+    "ConnectionHealthCheck": {
+      "title": "ConnectionHealthCheck",
+      "description": "Connectivity probe document read via getDocFromServer at application startup.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "Health check indicator.",
+          "maxLength": 32
+        }
+      }
+    },
+    "AdminAllowlist": {
+      "title": "AdminAllowlist",
+      "description": "Dynamic administrator email allowlist stored in nexora_config/admin_allowlist for RBAC rules.",
+      "type": "object",
+      "properties": {
+        "emails": {
+          "type": "array",
+          "description": "Bounded list of normalized lowercase verified administrator email addresses (max 50 entries)."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "Firebase UID of the verified admin who updated the allowlist.",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the allowlist was last updated."
+        }
+      },
+      "required": ["emails", "updatedAt"]
+    },
+    "AdminUserRecord": {
+      "title": "AdminUserRecord",
+      "description": "Dynamic administrator UID grant document stored under /nexora_admins/{userId}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Normalized lowercase administrator email.",
+          "maxLength": 254
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    }
+  },
+  "firestore": {
+    "/nexora_users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/NexoraUserProfile"
+      },
+      "description": "Stores private per-user RBAC profile, subscription plan, block state, and daily generation usage."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": {
+        "$ref": "#/entities/CloudProject"
+      },
+      "description": "Stores each authenticated user's saved multi-file projects."
+    },
+    "/nexora_config/admin_allowlist": {
+      "schema": {
+        "$ref": "#/entities/AdminAllowlist"
+      },
+      "description": "Stores the dynamic admin email allowlist evaluated by Firestore security rules."
+    },
+    "/nexora_config/{configId}": {
+      "schema": {
+        "$ref": "#/entities/MasterAdminConfig"
+      },
+      "description": "Stores the global master quota and shared fallback policy document at /nexora_config/master."
+    },
+    "/nexora_admins/{userId}": {
+      "schema": {
+        "$ref": "#/entities/AdminUserRecord"
+      },
+      "description": "Stores verified administrator UID grants for dynamic RBAC rule enforcement."
+    },
+    "/nexora_analytics/{metricDocId}": {
+      "schema": {
+        "$ref": "#/entities/PlatformAnalytics"
+      },
+      "description": "Stores global platform build and generation counters at /nexora_analytics/platform."
+    },
+    "/nexora_error_logs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/PlatformErrorLog"
+      },
+      "description": "Stores append-only client and AI error telemetry logs reviewed by admins."
+    },
+    "/test/{docId}": {
+      "schema": {
+        "$ref": "#/entities/ConnectionHealthCheck"
+      },
+      "description": "Server connectivity probe path queried on boot."
+    }
+  }
+}

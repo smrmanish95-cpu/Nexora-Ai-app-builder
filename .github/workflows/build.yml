@@ -1,0 +1,324 @@
+name: NEXORA Multi-Platform Build (Android APK & Windows EXE)
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Build target to run"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - apk
+          - exe
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            label: Android (Capacitor APK)
+            os: ubuntu-latest
+            artifact_name: nexora-android-apk
+          - platform: windows
+            label: Windows (Electron EXE)
+            os: windows-latest
+            artifact_name: nexora-windows-exe
+
+    steps:
+      - name: Check workflow target filter
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ github.event.inputs.target }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TARGET" ] && [ "$INPUT_TARGET" != "all" ]; then
+            if [ "$INPUT_TARGET" = "apk" ] && [ "$MATRIX_PLATFORM" != "android" ]; then
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping Windows leg because target=apk was selected."
+              exit 0
+            fi
+            if [ "$INPUT_TARGET" = "exe" ] && [ "$MATRIX_PLATFORM" != "windows" ]; then
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              echo "Skipping Android leg because target=exe was selected."
+              exit 0
+            fi
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        if: steps.filter.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        if: steps.filter.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java 17 (Temurin)
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'android'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Resolve npm cache path
+        id: npm-cache
+        if: steps.filter.outputs.enabled == 'true'
+        shell: bash
+        run: echo "dir=$(npm config get cache | tr -d '\r')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache npm packages
+        if: steps.filter.outputs.enabled == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.npm-cache.outputs.dir }}
+          key: ${{ runner.os }}-npm-${{ matrix.platform }}-${{ hashFiles('**/package-lock.json', '**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-${{ matrix.platform }}-
+            ${{ runner.os }}-npm-
+
+      - name: Cache Gradle caches & wrapper (Android)
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'android'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Cache Electron & electron-builder binaries (Windows)
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: ${{ runner.os }}-electron-${{ hashFiles('**/package-lock.json', '**/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
+
+      - name: Install dependencies
+        if: steps.filter.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          if [ -f "package-lock.json" ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Prepare web assets for Android Capacitor
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf www
+          if [ -f "scripts/prepare-capacitor.mjs" ]; then
+            npm run cap:prepare
+          elif [ -f "vite.config.ts" ] || [ -f "vite.config.js" ]; then
+            npx vite build --base=./ --outDir www
+          else
+            mkdir -p www
+            for item in index.html style.css script.js manifest.json assets; do
+              if [ -e "$item" ]; then
+                cp -r "$item" www/
+              fi
+            done
+          fi
+
+          if [ ! -f "capacitor.config.json" ]; then
+            cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.nexora.builder",
+            "appName": "NEXORA",
+            "webDir": "www",
+            "bundledWebRuntime": false,
+            "android": {
+              "allowMixedContent": true
+            }
+          }
+          EOF
+          fi
+
+          if [ ! -d "node_modules/@capacitor/android" ] || [ ! -d "node_modules/@capacitor/cli" ]; then
+            npm install --no-audit --no-fund @capacitor/core@^6.1.2 @capacitor/cli@^6.1.2 @capacitor/android@^6.1.2
+          fi
+
+      - name: Sync Android Capacitor project & apply icon
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          ICON_SRC=""
+          if [ -f "assets/icon.png" ]; then
+            ICON_SRC="assets/icon.png"
+          elif [ -f "resources/icon.png" ]; then
+            ICON_SRC="resources/icon.png"
+          fi
+          if [ -n "$ICON_SRC" ]; then
+            for dir in android/app/src/main/res/mipmap-*; do
+              if [ -d "$dir" ]; then
+                cp "$ICON_SRC" "$dir/ic_launcher.png" || true
+                cp "$ICON_SRC" "$dir/ic_launcher_round.png" || true
+              fi
+            done
+          fi
+
+      - name: Build Android Debug APK with Gradle
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Stage & verify Android APK artifact
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'android'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf artifacts/android
+          mkdir -p artifacts/android
+          shopt -s nullglob
+          APK_FILES=(android/app/build/outputs/apk/debug/*.apk)
+          if [ ${#APK_FILES[@]} -eq 0 ]; then
+            echo "Error: No APK files were generated."
+            exit 1
+          fi
+          cp "${APK_FILES[@]}" artifacts/android/
+          ls -lh artifacts/android/*.apk
+
+      - name: Package Windows Portable EXE (Electron)
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'windows'
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          set -euo pipefail
+          rm -rf artifacts/windows
+          mkdir -p artifacts/windows
+
+          HAS_BUILD_WIN=$(node -e "const p=require('./package.json'); process.stdout.write(p.scripts && p.scripts['build:win'] ? 'yes' : 'no')")
+          if [ "$HAS_BUILD_WIN" = "yes" ] && [ -f "electron-main.js" ]; then
+            npm run build:win
+          else
+            rm -rf www release
+            if [ -f "vite.config.ts" ] || [ -f "vite.config.js" ]; then
+              npx vite build --base=./ --outDir www
+            else
+              mkdir -p www
+              for item in index.html style.css script.js manifest.json assets; do
+                if [ -e "$item" ]; then
+                  cp -r "$item" www/
+                fi
+              done
+            fi
+
+            cat > electron-main.cjs <<'EOF'
+          const { app, BrowserWindow, Menu } = require('electron');
+          const path = require('path');
+
+          function createWindow() {
+            const win = new BrowserWindow({
+              width: 1280,
+              height: 820,
+              minWidth: 800,
+              minHeight: 600,
+              title: 'NEXORA AI Software Builder',
+              backgroundColor: '#060918',
+              autoHideMenuBar: true,
+              webPreferences: {
+                contextIsolation: true,
+                nodeIntegration: false,
+              },
+            });
+            Menu.setApplicationMenu(null);
+            win.loadFile(path.join(__dirname, 'www', 'index.html'));
+          }
+
+          app.whenReady().then(() => {
+            createWindow();
+            app.on('activate', () => {
+              if (BrowserWindow.getAllWindows().length === 0) createWindow();
+            });
+          });
+
+          app.on('window-all-closed', () => {
+            if (process.platform !== 'darwin') app.quit();
+          });
+          EOF
+
+            cat > electron-builder.yml <<'EOF'
+          appId: com.nexora.builder
+          productName: NEXORA
+          directories:
+            output: release
+          files:
+            - electron-main.cjs
+            - www/**/*
+            - "!node_modules/**/*"
+          extraMetadata:
+            main: electron-main.cjs
+          npmRebuild: false
+          win:
+            target:
+              - target: portable
+                arch:
+                  - x64
+          EOF
+
+            if [ ! -d "node_modules/electron" ] || [ ! -d "node_modules/electron-builder" ]; then
+              npm install --no-save --no-audit --no-fund electron@^32.2.0 electron-builder@^25.1.8
+            fi
+
+            npx electron-builder --config electron-builder.yml --win portable --publish never
+          fi
+
+      - name: Stage & verify Windows EXE artifact
+        if: steps.filter.outputs.enabled == 'true' && matrix.platform == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/windows
+          shopt -s nullglob
+          EXE_FILES=(release/*.exe dist/*.exe)
+          if [ ${#EXE_FILES[@]} -eq 0 ]; then
+            echo "Error: No Windows EXE files were generated."
+            exit 1
+          fi
+          cp "${EXE_FILES[@]}" artifacts/windows/
+          ls -lh artifacts/windows/*.exe
+
+      - name: Upload ${{ matrix.label }} artifact
+        if: steps.filter.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: artifacts/${{ matrix.platform }}/*
+          retention-days: 30
+          if-no-files-found: error
