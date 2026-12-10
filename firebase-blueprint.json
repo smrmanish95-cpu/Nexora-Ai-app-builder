@@ -165,7 +165,7 @@
         "sharedFallbackProvider": {
           "type": "string",
           "description": "Provider used for shared fallback.",
-          "enum": ["gemini", "openai", "openrouter"]
+          "enum": ["gemini", "groq", "cerebras", "deepseek", "openrouter"]
         },
         "sharedOpenrouterModel": {
           "type": "string",
@@ -355,6 +355,92 @@
         }
       },
       "required": ["uid", "email", "grantedAt"]
+    },
+    "UserApiKeyVault": {
+      "title": "UserApiKeyVault",
+      "description": "Owner-encrypted zero-loss API key backup envelope stored privately at /users/{userId}/vault/api_keys.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching the parent path.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Vault encryption envelope version (3)."
+        },
+        "encrypted": {
+          "type": "boolean",
+          "description": "Indicates payload ciphertext is AES-256-GCM encrypted client-side."
+        },
+        "mode": {
+          "type": "string",
+          "description": "Key derivation mode identifier.",
+          "enum": ["firebase-uid-aes-gcm"]
+        },
+        "kdf": {
+          "type": "string",
+          "description": "Key derivation algorithm.",
+          "enum": ["PBKDF2-SHA256"]
+        },
+        "iterations": {
+          "type": "integer",
+          "description": "PBKDF2 iteration count."
+        },
+        "saltB64": {
+          "type": "string",
+          "description": "Base64-encoded cryptographic salt.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ivB64": {
+          "type": "string",
+          "description": "Base64-encoded AES-GCM IV.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ciphertextB64": {
+          "type": "string",
+          "description": "Base64-encoded AES-GCM ciphertext of serialized API key config.",
+          "minLength": 1,
+          "maxLength": 120000
+        },
+        "keyCount": {
+          "type": "integer",
+          "description": "Total number of saved API keys inside the encrypted vault."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Client update timestamp in milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when vault was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when vault was last synced."
+        }
+      },
+      "required": [
+        "uid",
+        "version",
+        "encrypted",
+        "mode",
+        "kdf",
+        "iterations",
+        "saltB64",
+        "ivB64",
+        "ciphertextB64",
+        "keyCount",
+        "updatedAtMs",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -369,6 +455,12 @@
         "$ref": "#/entities/CloudProject"
       },
       "description": "Stores each authenticated user's saved multi-file projects."
+    },
+    "/users/{userId}/vault/{vaultId}": {
+      "schema": {
+        "$ref": "#/entities/UserApiKeyVault"
+      },
+      "description": "Stores each authenticated user's strictly owner-only encrypted API key backup vault at /users/{userId}/vault/api_keys."
     },
     "/nexora_config/admin_allowlist": {
       "schema": {

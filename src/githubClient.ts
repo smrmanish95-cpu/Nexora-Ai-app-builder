@@ -1,5 +1,6 @@
 import { PlatformTarget, ProjectFiles } from './templates';
 import { sanitizeAndroidPackageId } from './aiResponseParser';
+import { resolveBackendUrl } from './services/api';
 
 export interface GitHubUserProfile {
   login: string;
@@ -754,7 +755,7 @@ export async function downloadArtifactFromGitHub(
 ): Promise<Blob> {
   const idToken = authContext?.idToken?.trim() || '';
   const fbApiKey = authContext?.firebaseApiKey?.trim() || '';
-  const proxyRes = await fetch('/api/github/artifact', {
+  const proxyRes = await fetch(resolveBackendUrl('/api/github/artifact'), {
     method: 'POST',
     credentials: 'same-origin',
     headers: {

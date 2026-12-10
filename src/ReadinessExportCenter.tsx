@@ -28,6 +28,7 @@ import {
   AiProvider,
   ALL_AI_PROVIDERS,
 } from './aiProviders';
+import { resolveBackendUrl } from './services/api';
 import {
   buildUnifiedProjectPackageMap,
   exportAndroidNativeProjectZip,
@@ -231,7 +232,7 @@ export const ReadinessExportCenter: React.FC<ReadinessExportCenterProps> = ({
       if (!authPayload?.idToken) {
         throw new Error('Admin Firebase session token required to load Web Builder source.');
       }
-      const res = await fetch('/api/builder/source-files', {
+      const res = await fetch(resolveBackendUrl('/api/builder/source-files'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

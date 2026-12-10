@@ -123,16 +123,25 @@ import {
 import {
   type ApiKeysConfig,
   type BackendDatabaseTarget,
+  buildSerializableKeysBackupJson,
   CORE_FILES,
+  countAllSavedApiKeys,
+  createCustomApiKeyId,
+  type CustomApiKeyEntry,
+  type CustomApiKeyProviderType,
   DEFAULT_KEYS,
   getFallbackChainHelper,
   getFallbackPlanHelper,
   getProviderModelLabelHelper,
   hasAdminDeploymentTokens,
   hasAnySecretTokens,
+  hasCustomAiKeyForProvider,
   isProviderConfiguredHelper,
   isProviderEnabledHelper,
   KEYS_STORAGE_KEY,
+  mergeApiKeysNonDestructive,
+  normalizeCustomApiKeysList,
+  parseKeysBackupImportJson,
   persistGuestSessionUsage,
   parseKeysPayload,
   readGuestSessionUsage,
@@ -179,18 +188,22 @@ import {
   DEFAULT_MASTER_CONFIG,
   DEFAULT_PLATFORM_ANALYTICS,
   deleteCloudProjectInFirestore,
+  deleteUserApiVaultFromFirestore,
   disconnectFirebaseProject,
   duplicateCloudProjectInFirestore,
   fetchAllUsersInFirestore,
   fetchMasterAdminConfig,
   fetchPlatformAnalytics,
+  fetchUserApiVaultFromFirestore,
   fetchUserCloudProjects,
   FirebaseAuthUser,
   FirebaseWebConfig,
+  formatFirebaseAuthError,
   generateNexoraFirestoreRules,
   getFirebaseIdToken,
   getTodayQuotaDateKey,
   incrementUserDailyGeneration,
+  isCapacitorNativeApp,
   isFirebaseConfigReady,
   logPlatformErrorToFirestore,
   MasterAdminConfig,
@@ -205,9 +218,11 @@ import {
   reloadFirebaseAuthUser,
   saveMasterAdminConfig,
   saveProjectToFirestore,
+  saveUserApiVaultToFirestore,
   sendPasswordReset,
   sendUserEmailVerification,
   signInEmailPassword,
+  signInWithGoogleNativeOrWeb,
   signInWithGooglePopup,
   signOutFirebase,
   subscribeToAuthChanges,
@@ -217,6 +232,11 @@ import {
   updateUserRbacInFirestore,
   UserPlan,
 } from './firebaseClient';
+import {
+  clearStoredAuthToken,
+  resolveBackendUrl,
+  subscribeApiUnauthorized,
+} from './services/api';
 import {
   buildGitHubPushManifest,
   createGitHubRepository,
@@ -282,14 +302,19 @@ import {
 } from './backendInjection';
 import {
   clearBrowserKeystoreKey,
+  clearPersistentKeysMirrorFromIdb,
   decryptStringWithBrowserKeystore,
   decryptStringWithPin,
+  decryptVaultForFirebaseUser,
   EncryptedKeyVault,
   encryptStringWithBrowserKeystore,
   encryptStringWithPin,
+  encryptVaultForFirebaseUser,
   isBrowserKeystoreVault,
   isEncryptedKeyVault,
   isWebCryptoAvailable,
+  loadPersistentKeysMirrorFromIdb,
+  savePersistentKeysMirrorToIdb,
 } from './keyCrypto';
 import { AppIconStudio } from './AppIconStudio';
 import { AdminPanelView, ServerFallbackStatus } from './AdminPanelView';
@@ -494,6 +519,12 @@ export default function App() {
   const [sessionOnlySecretsWarning, setSessionOnlySecretsWarning] = useState(false);
   const [storageQuotaWarning, setStorageQuotaWarning] = useState<string | null>(null);
   const lastQuotaToastAtRef = useRef<number>(0);
+  const hydratedLocalVaultRef = useRef<boolean>(false);
+  const hydratedIdbMirrorRef = useRef<boolean>(false);
+  const cloudVaultSyncedUidRef = useRef<string | null>(null);
+  const keysImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [cloudVaultStatus, setCloudVaultStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [clearKeysConfirmOpen, setClearKeysConfirmOpen] = useState<boolean>(false);
 
   const [projectName, setProjectName] = useState<string>(() => {
     try {
@@ -802,6 +833,17 @@ export default function App() {
     vercel: false,
   });
   const [copiedSecretField, setCopiedSecretField] = useState<string | null>(null);
+  const [showAddCustomKeyForm, setShowAddCustomKeyForm] = useState(false);
+  const [newCustomKeyName, setNewCustomKeyName] = useState('');
+  const [newCustomKeyProvider, setNewCustomKeyProvider] = useState<CustomApiKeyProviderType>('gemini');
+  const [newCustomKeyValue, setNewCustomKeyValue] = useState('');
+  const [newCustomKeyEndpoint, setNewCustomKeyEndpoint] = useState('');
+  const [newCustomKeyModel, setNewCustomKeyModel] = useState('');
+  const [newCustomKeyUseFallback, setNewCustomKeyUseFallback] = useState(true);
+  const [customKeyVisibility, setCustomKeyVisibility] = useState<Record<string, boolean>>({});
+  const [customKeyTestStatus, setCustomKeyTestStatus] = useState<
+    Record<string, { status: 'checking' | 'valid' | 'error'; message: string; latencyMs?: number }>
+  >({});
 
   // Live Firebase SDK Connection, Auth, & Firestore Projects State
   const [firebaseBundle, setFirebaseBundle] = useState<Awaited<
@@ -811,7 +853,17 @@ export default function App() {
   const [firebaseConnError, setFirebaseConnError] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseAuthUser | null>(null);
   const [authResolved, setAuthResolved] = useState(false);
-  const [guestDemoMode, setGuestDemoMode] = useState(false);
+  const [guestDemoMode, setGuestDemoMode] = useState<boolean>(() => {
+    try {
+      return (
+        localStorage.getItem('nexora_guest_session') === '1' ||
+        sessionStorage.getItem('nexora_guest_session') === '1'
+      );
+    } catch {
+      return false;
+    }
+  });
+  const guestDemoModeRef = useRef<boolean>(guestDemoMode);
   const [serverVerifiedAdmin, setServerVerifiedAdmin] = useState(false);
   const [serverRoleResolved, setServerRoleResolved] = useState(false);
   const [guestGenerationsUsed, setGuestGenerationsUsed] = useState<number>(
@@ -1306,6 +1358,11 @@ export default function App() {
             setAuthResolved(true);
             if (user) {
               setGuestDemoMode(false);
+              try {
+                sessionStorage.removeItem('nexora_guest_session');
+              } catch {
+                // ignore storage errors
+              }
             } else {
               setProfileSyncError(null);
               setServerVerifiedAdmin(false);
@@ -1407,9 +1464,190 @@ export default function App() {
   );
 
   const isAuthenticatedToWorkspace = useMemo(
-    () => (firebaseConfigured ? Boolean(firebaseUser) : guestDemoMode),
-    [firebaseConfigured, firebaseUser, guestDemoMode]
+    () => Boolean(firebaseUser) || guestDemoMode,
+    [firebaseUser, guestDemoMode]
   );
+
+  useEffect(() => {
+    guestDemoModeRef.current = guestDemoMode;
+  }, [guestDemoMode]);
+
+  // Cleanly handle 401/expired backend API tokens without disrupting Guest/Local APK sessions
+  useEffect(() => {
+    return subscribeApiUnauthorized((reason) => {
+      let persistedGuest = false;
+      try {
+        persistedGuest =
+          localStorage.getItem('nexora_guest_session') === '1' ||
+          sessionStorage.getItem('nexora_guest_session') === '1';
+      } catch {
+        persistedGuest = false;
+      }
+      if (guestDemoModeRef.current || persistedGuest) {
+        return;
+      }
+      setAuthError(reason || 'Session expired. कृपया दोबारा लॉगिन करें।');
+      notify('warning', 'Session Expired', reason || 'Please sign in again.');
+    });
+  }, [notify]);
+
+  const syncKeysToCloudVault = useCallback(
+    async (targetKeys: ApiKeysConfig) => {
+      if (!firebaseBundle || !firebaseUser || !isWebCryptoAvailable()) {
+        return;
+      }
+      const payload = isAdminUser
+        ? targetKeys
+        : stripSecretsFromKeysConfig(targetKeys, false, true);
+      const totalKeys = countAllSavedApiKeys(payload, isAdminUser);
+      if (totalKeys === 0) {
+        return;
+      }
+      setCloudVaultStatus('syncing');
+      try {
+        const envelope = await encryptVaultForFirebaseUser(
+          JSON.stringify(payload),
+          firebaseUser.uid,
+          totalKeys
+        );
+        await saveUserApiVaultToFirestore(firebaseBundle, firebaseUser.uid, envelope);
+        setCloudVaultStatus('synced');
+      } catch (err) {
+        console.warn('Cloud API vault sync skipped:', err);
+        setCloudVaultStatus('error');
+      }
+    },
+    [firebaseBundle, firebaseUser, isAdminUser]
+  );
+
+  // Restore lossless IndexedDB key mirror (survives localStorage resets, PWA/WebView restarts & origin storage eviction)
+  useEffect(() => {
+    if (!authResolved || !serverRoleResolved || vaultLocked || hydratedIdbMirrorRef.current) {
+      return;
+    }
+    hydratedIdbMirrorRef.current = true;
+    let cancelled = false;
+
+    (async () => {
+      const rawMirror = await loadPersistentKeysMirrorFromIdb();
+      if (cancelled || !rawMirror) return;
+      try {
+        const parsedMirror = parseKeysPayload(JSON.parse(rawMirror));
+        const safeMirror = isAdminUser
+          ? parsedMirror
+          : stripSecretsFromKeysConfig(parsedMirror, false, true);
+        if (!hasAnySecretTokens(safeMirror) && safeMirror.customApiKeys.length === 0) {
+          return;
+        }
+        setKeys((prev) => {
+          const merged = mergeApiKeysNonDestructive(prev, safeMirror, {
+            preferIncomingSecrets: false,
+          });
+          writeUserCloudAiProvidersToStorage(merged);
+          return merged;
+        });
+        setDraftKeys((prev) =>
+          mergeApiKeysNonDestructive(prev, safeMirror, {
+            preferIncomingSecrets: false,
+          })
+        );
+      } catch {
+        // ignore corrupt mirror payload
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authResolved, serverRoleResolved, isAdminUser, vaultLocked]);
+
+  // Restore & merge encrypted per-user Firebase Key Vault (persists across new URLs, app updates & devices)
+  useEffect(() => {
+    if (
+      !firebaseBundle ||
+      !firebaseUser ||
+      !authResolved ||
+      !serverRoleResolved ||
+      vaultLocked ||
+      encryptedVault ||
+      !isWebCryptoAvailable()
+    ) {
+      return;
+    }
+    if (cloudVaultSyncedUidRef.current === firebaseUser.uid) {
+      return;
+    }
+    cloudVaultSyncedUidRef.current = firebaseUser.uid;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const vaultDoc = await fetchUserApiVaultFromFirestore(firebaseBundle, firebaseUser.uid);
+        if (cancelled) return;
+
+        if (!vaultDoc) {
+          const localCount = countAllSavedApiKeys(keys, isAdminUser);
+          if (localCount > 0) {
+            await syncKeysToCloudVault(keys);
+          }
+          return;
+        }
+
+        const plaintext = await decryptVaultForFirebaseUser(vaultDoc, firebaseUser.uid);
+        if (cancelled) return;
+
+        const parsedCloud = parseKeysPayload(JSON.parse(plaintext));
+        const safeCloud = isAdminUser
+          ? parsedCloud
+          : stripSecretsFromKeysConfig(parsedCloud, false, true);
+
+        let mergedForUpload: ApiKeysConfig | null = null;
+        setKeys((prev) => {
+          const merged = mergeApiKeysNonDestructive(prev, safeCloud, {
+            preferIncomingSecrets: false,
+          });
+          mergedForUpload = merged;
+          writeUserCloudAiProvidersToStorage(merged);
+          void savePersistentKeysMirrorToIdb(JSON.stringify(merged));
+          return merged;
+        });
+        setDraftKeys((prev) =>
+          mergeApiKeysNonDestructive(prev, safeCloud, {
+            preferIncomingSecrets: false,
+          })
+        );
+        setCloudVaultStatus('synced');
+
+        if (mergedForUpload) {
+          const finalSnapshot = mergedForUpload as ApiKeysConfig;
+          const cloudCount = countAllSavedApiKeys(safeCloud, isAdminUser);
+          const mergedCount = countAllSavedApiKeys(finalSnapshot, isAdminUser);
+          if (mergedCount > cloudCount) {
+            await syncKeysToCloudVault(finalSnapshot);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.warn('Cloud API vault restore warning:', err);
+          setCloudVaultStatus('error');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    firebaseBundle,
+    firebaseUser,
+    authResolved,
+    serverRoleResolved,
+    isAdminUser,
+    vaultLocked,
+    encryptedVault,
+    keys,
+    syncKeysToCloudVault,
+  ]);
 
   // Enforce RBAC route, vault & key-isolation guard:
   // non-admins cannot access Admin Panel, unlock key vault, or hold admin/shared secrets in memory;
@@ -1448,23 +1686,29 @@ export default function App() {
       return;
     }
 
-    if (hasAnySecretTokens(keys)) {
+    if (hydratedLocalVaultRef.current) {
       return;
     }
+    hydratedLocalVaultRef.current = true;
 
     let cancelled = false;
 
     (async () => {
       const applyHydratedAdminKeys = (hydrated: ApiKeysConfig) => {
         if (cancelled) return;
-        setKeys((prev) => ({
-          ...hydrated,
-          adminEmails: prev.adminEmails || hydrated.adminEmails,
-        }));
-        setDraftKeys((prev) => ({
-          ...hydrated,
-          adminEmails: prev.adminEmails || hydrated.adminEmails,
-        }));
+        setKeys((prev) => {
+          const merged = mergeApiKeysNonDestructive(prev, hydrated, {
+            preferIncomingSecrets: false,
+          });
+          writeUserCloudAiProvidersToStorage(merged);
+          void savePersistentKeysMirrorToIdb(JSON.stringify(merged));
+          return merged;
+        });
+        setDraftKeys((prev) =>
+          mergeApiKeysNonDestructive(prev, hydrated, {
+            preferIncomingSecrets: false,
+          })
+        );
         if (
           hydrated.deployProvider === 'vercel' ||
           (!hydrated.netlifyToken.trim() && hydrated.vercelToken.trim())
@@ -1515,7 +1759,7 @@ export default function App() {
         }
 
         const hydrated = parseKeysPayload(parsed);
-        if (hasAnySecretTokens(hydrated)) {
+        if (hasAnySecretTokens(hydrated) || hydrated.customApiKeys.length > 0) {
           applyHydratedAdminKeys(hydrated);
           const upgraded = await encryptStringWithBrowserKeystore(JSON.stringify(hydrated));
           if (cancelled) return;
@@ -1605,7 +1849,7 @@ export default function App() {
         const fbApiKey = keys.firebaseConfig.apiKey.trim();
         const controller = new AbortController();
         const timerId = window.setTimeout(() => controller.abort(), 8000);
-        const res = await fetch('/api/health/ai', {
+        const res = await fetch(resolveBackendUrl('/api/health/ai'), {
           method: 'POST',
           credentials: 'same-origin',
           signal: controller.signal,
@@ -1886,7 +2130,7 @@ export default function App() {
       const fbDbId = keys.firebaseConfig.firestoreDatabaseId?.trim() || undefined;
 
       const [masterRes, aiStatusRes, usageRes] = await Promise.all([
-        fetch('/api/admin/master-status', {
+        fetch(resolveBackendUrl('/api/admin/master-status'), {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -1899,8 +2143,8 @@ export default function App() {
             firestoreDatabaseId: fbDbId,
           }),
         }),
-        fetch('/api/ai/status', { cache: 'no-store', credentials: 'same-origin' }),
-        fetch('/api/ai/usage', {
+        fetch(resolveBackendUrl('/api/ai/status'), { cache: 'no-store', credentials: 'same-origin' }),
+        fetch(resolveBackendUrl('/api/ai/usage'), {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -2306,22 +2550,10 @@ export default function App() {
     [isAdminUser, keys, serverEnvProviders]
   );
 
-  const savedKeysCount = useMemo(() => {
-    let count = 0;
-    if (keys.geminiKey.trim()) count++;
-    if (keys.groqKey.trim()) count++;
-    if (keys.cerebrasKey.trim()) count++;
-    if (keys.deepseekKey.trim()) count++;
-    if (keys.openrouterKey.trim()) count++;
-    if (isAdminUser) {
-      if (keys.githubToken.trim()) count++;
-      if (keys.netlifyToken.trim()) count++;
-      if (keys.vercelToken.trim()) count++;
-    }
-    if (isFirebaseConfigReady(keys.firebaseConfig)) count++;
-    if (isSupabaseConfigReady(keys.supabaseConfig)) count++;
-    return count;
-  }, [isAdminUser, keys]);
+  const savedKeysCount = useMemo(
+    () => countAllSavedApiKeys(keys, isAdminUser),
+    [isAdminUser, keys]
+  );
 
   const fallbackChain = useMemo(() => getFallbackChain(keys), [getFallbackChain, keys]);
 
@@ -2480,21 +2712,28 @@ export default function App() {
 
   const persistKeysConfig = useCallback(
     async (nextKeys: ApiKeysConfig) => {
-      // Persist workspace prefs + optional user free-tier cloud AI keys/toggles locally for all users
+      // Persist workspace prefs + user AI keys/toggles locally + redundant IndexedDB mirror + Cloud Vault
+      const safeForMirror = isAdminUser
+        ? nextKeys
+        : stripSecretsFromKeysConfig(nextKeys, false, true);
+
       const prefsRes = writeLocalStorageSafe(
         USER_PREFS_STORAGE_KEY,
-        JSON.stringify(extractNonSecretUserPrefs(nextKeys))
+        JSON.stringify(extractNonSecretUserPrefs(safeForMirror))
       );
       if (!prefsRes.ok) {
         setStorageQuotaWarning(prefsRes.errorMessage || 'Unable to save preferences to localStorage.');
       }
 
-      const aiProvidersRes = writeUserCloudAiProvidersToStorage(nextKeys);
+      const aiProvidersRes = writeUserCloudAiProvidersToStorage(safeForMirror);
       if (!aiProvidersRes.ok) {
         setStorageQuotaWarning(
           aiProvidersRes.errorMessage || 'Unable to save cloud AI provider settings to localStorage.'
         );
       }
+
+      void savePersistentKeysMirrorToIdb(JSON.stringify(safeForMirror));
+      void syncKeysToCloudVault(safeForMirror);
 
       if (!isAdminUser) {
         return;
@@ -2569,16 +2808,19 @@ export default function App() {
           return;
         }
 
-        // Browser keystore unavailable and unencrypted opt-in is off:
-        // keep secrets in active memory only and strip tokens from localStorage
-        const writeRes = writeLocalStorageSafe(
-          KEYS_STORAGE_KEY,
-          JSON.stringify(stripSecretsFromKeysConfig(nextKeys, true))
-        );
-        if (!writeRes.ok) {
-          setStorageQuotaWarning(writeRes.errorMessage || 'Failed to save non-secret configuration.');
-          notify('error', 'Settings Storage Error', writeRes.errorMessage);
-          return;
+        // Preserve any already-saved KEYS_STORAGE_KEY entry instead of wiping secrets when browser keystore temporarily fails;
+        // AI keys remain safely stored in USER_AI_PROVIDERS_STORAGE_KEY, IndexedDB mirror, and Firebase Cloud Vault.
+        const existingRaw = localStorage.getItem(KEYS_STORAGE_KEY);
+        if (!existingRaw) {
+          const writeRes = writeLocalStorageSafe(
+            KEYS_STORAGE_KEY,
+            JSON.stringify(stripSecretsFromKeysConfig(nextKeys, true, true))
+          );
+          if (!writeRes.ok) {
+            setStorageQuotaWarning(writeRes.errorMessage || 'Failed to save non-secret configuration.');
+            notify('error', 'Settings Storage Error', writeRes.errorMessage);
+            return;
+          }
         }
         setBrowserKeystoreActive(false);
         setUnencryptedSecretsWarning(false);
@@ -2588,7 +2830,7 @@ export default function App() {
         notify('error', 'Key Storage Failed', msg);
       }
     },
-    [isAdminUser, vaultLocked, allowUnencryptedKeyFallback, notify]
+    [isAdminUser, vaultLocked, allowUnencryptedKeyFallback, notify, syncKeysToCloudVault]
   );
 
   const handleProviderChange = (provider: AiProvider) => {
@@ -3900,6 +4142,17 @@ export default function App() {
     [keys.geminiModel, keys.groqModel, keys.cerebrasModel, keys.deepseekModel, keys.openrouterModel]
   );
 
+  const buildCustomAiKeysPayload = useCallback((): CustomApiKeyEntry[] | undefined => {
+    const active = normalizeCustomApiKeysList(keys.customApiKeys).filter(
+      (entry) =>
+        entry.enabled &&
+        entry.useForAiFallback &&
+        entry.providerType !== 'custom-service' &&
+        Boolean(entry.apiKey.trim())
+    );
+    return active.length > 0 ? active : undefined;
+  }, [keys.customApiKeys]);
+
   const invokeSingleProvider = async (
     provider: AiProvider,
     instruction: string,
@@ -3991,7 +4244,15 @@ export default function App() {
                 ? serverEnvProviders.openrouter
                 : serverEnvProviders.gemini;
 
-    if (provider !== 'pollinations' && !clientApiKey && !hasServerEnv) {
+    const customApiKeysPayload = buildCustomAiKeysPayload();
+    const hasCustomProviderKey =
+      hasCustomAiKeyForProvider(provider, keys) ||
+      Boolean(
+        provider === 'openrouter' &&
+          customApiKeysPayload?.some((entry) => entry.providerType === 'openai-compatible')
+      );
+
+    if (provider !== 'pollinations' && !clientApiKey && !hasServerEnv && !hasCustomProviderKey) {
       throw new Error(
         `${AI_PROVIDER_LABELS[provider]} key is not set. Add a free-tier key in Settings or rely on zero-key cloud fallback.`
       );
@@ -4054,6 +4315,7 @@ export default function App() {
             : {}),
           ...(clientApiKey ? { apiKey: clientApiKey } : {}),
           ...(providerKeysPayload ? { providerKeys: providerKeysPayload } : {}),
+          ...(customApiKeysPayload ? { customApiKeys: customApiKeysPayload } : {}),
           enabledProviders: enabledProvidersPayload,
           models: modelsPayload,
         },
@@ -4281,7 +4543,14 @@ export default function App() {
       serverEnvProviders,
       temporarilyUnavailable: getActiveClientCooldowns(),
     });
-    const queue = plan.runnable;
+    const customApiKeysPayload = buildCustomAiKeysPayload();
+    const hasCustomEndpointKey = Boolean(
+      customApiKeysPayload?.some(
+        (entry) => entry.providerType === 'openai-compatible' && Boolean(entry.endpointUrl.trim())
+      )
+    );
+    const queue =
+      plan.runnable.length === 0 && hasCustomEndpointKey ? (['openrouter'] as AiProvider[]) : plan.runnable;
 
     if (queue.length === 0 && !canUseSharedFallback) {
       throw new Error(
@@ -4900,7 +5169,14 @@ export default function App() {
     };
 
     try {
-      const queue = plan.runnable;
+      const customApiKeysPayload = buildCustomAiKeysPayload();
+      const hasCustomEndpointKey = Boolean(
+        customApiKeysPayload?.some(
+          (entry) => entry.providerType === 'openai-compatible' && Boolean(entry.endpointUrl.trim())
+        )
+      );
+      const queue =
+        plan.runnable.length === 0 && hasCustomEndpointKey ? (['openrouter'] as AiProvider[]) : plan.runnable;
       if (queue.length === 0 && !canUseSharedFallback) {
         throw new Error(
           'No cloud AI provider is enabled right now. Enable Puter.js / Pollinations or add a free API key in Settings.'
@@ -5003,6 +5279,7 @@ export default function App() {
                   : {}),
                 ...(clientApiKey ? { apiKey: clientApiKey } : {}),
                 ...(providerKeysPayload ? { providerKeys: providerKeysPayload } : {}),
+                ...(customApiKeysPayload ? { customApiKeys: customApiKeysPayload } : {}),
                 enabledProviders: enabledProvidersPayload,
                 models: modelsPayload,
               },
@@ -5499,8 +5776,18 @@ export default function App() {
   // Firebase Auth Handlers
   const handleEmailAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authBusy) return;
     if (!firebaseBundle) {
       setAuthError('Connect your Firebase Web Config first to use Email/Password sign-in.');
+      return;
+    }
+    const cleanEmail = authEmail.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setAuthError('Please enter a valid email address. कृपया सही ईमेल पता डालें।');
+      return;
+    }
+    if (!authPassword || authPassword.length < 6) {
+      setAuthError('Password must be at least 6 characters. पासवर्ड कम से कम 6 अक्षरों का होना चाहिए।');
       return;
     }
     setAuthBusy(true);
@@ -5510,22 +5797,32 @@ export default function App() {
       if (authMode === 'signup') {
         const created = await registerEmailPassword(
           firebaseBundle,
-          authEmail,
+          cleanEmail,
           authPassword,
           authDisplayName
         );
         setFirebaseUser(created);
         setGuestDemoMode(false);
+        try {
+          sessionStorage.removeItem('nexora_guest_session');
+        } catch {
+          // ignore storage errors
+        }
         notify('success', 'Account Created', 'Signed in to NEXORA with your new Firebase account.');
       } else {
-        const signedIn = await signInEmailPassword(firebaseBundle, authEmail, authPassword);
+        const signedIn = await signInEmailPassword(firebaseBundle, cleanEmail, authPassword);
         setFirebaseUser(signedIn);
         setGuestDemoMode(false);
+        try {
+          sessionStorage.removeItem('nexora_guest_session');
+        } catch {
+          // ignore storage errors
+        }
         notify('success', 'Signed In', 'Welcome back to NEXORA.');
       }
       setAuthPassword('');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Firebase authentication failed.';
+      const msg = formatFirebaseAuthError(err);
       setAuthError(msg);
       notify('error', 'Authentication Failed', msg);
     } finally {
@@ -5535,20 +5832,26 @@ export default function App() {
 
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authBusy) return;
     if (!firebaseBundle) {
       setAuthError('Connect your Firebase Web Config first before resetting passwords.');
+      return;
+    }
+    const cleanEmail = authEmail.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setAuthError('Enter your valid email address first to receive a password reset link.');
       return;
     }
     setAuthBusy(true);
     setAuthError(null);
     setAuthSuccessNotice(null);
     try {
-      await sendPasswordReset(firebaseBundle, authEmail);
-      const notice = `Password reset email sent to ${authEmail.trim()}. Check your inbox and spam folder.`;
+      await sendPasswordReset(firebaseBundle, cleanEmail);
+      const notice = `Password reset email sent to ${cleanEmail}. Check your inbox and spam folder.`;
       setAuthSuccessNotice(notice);
       notify('success', 'Reset Link Sent', notice);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unable to send password reset email.';
+      const msg = formatFirebaseAuthError(err);
       setAuthError(msg);
       notify('error', 'Password Reset Failed', msg);
     } finally {
@@ -5557,6 +5860,7 @@ export default function App() {
   };
 
   const handleGoogleSignIn = async () => {
+    if (authBusy) return;
     if (!firebaseBundle) {
       const msg = 'Connect your Firebase Web Config first to enable Google Sign-In.';
       setAuthError(msg);
@@ -5568,12 +5872,17 @@ export default function App() {
     setAuthError(null);
     setAuthSuccessNotice(null);
     try {
-      const user = await signInWithGooglePopup(firebaseBundle);
+      const user = await signInWithGoogleNativeOrWeb(firebaseBundle);
       setFirebaseUser(user);
       setGuestDemoMode(false);
+      try {
+        sessionStorage.removeItem('nexora_guest_session');
+      } catch {
+        // ignore storage errors
+      }
       notify('success', 'Signed In', `Authenticated as ${user.email || 'Google User'}.`);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
+      const msg = formatFirebaseAuthError(err);
       setAuthError(msg);
       notify('error', 'Google Sign-In Failed', msg);
     } finally {
@@ -5582,11 +5891,22 @@ export default function App() {
   };
 
   const handleContinueAsGuestDemo = () => {
-    if (firebaseConfigured) return;
+    if (authBusy) return;
     setAuthError(null);
     setAuthSuccessNotice(null);
+    try {
+      localStorage.setItem('nexora_guest_session', '1');
+      sessionStorage.setItem('nexora_guest_session', '1');
+    } catch {
+      // ignore storage errors
+    }
+    guestDemoModeRef.current = true;
     setGuestDemoMode(true);
-    notify('info', 'Guest / Demo Mode', 'Entered local workspace demo. Connect Firebase anytime in Settings.');
+    notify(
+      'info',
+      'Guest Mode Active',
+      'Signed in as Guest / Local User. आपकी सेव की हुई सभी API keys सुरक्षित हैं; Cloud Sync के लिए कभी भी Login कर सकते हैं।'
+    );
   };
 
   const handleGateConnectFirebase = async (e: React.FormEvent) => {
@@ -5620,7 +5940,15 @@ export default function App() {
 
   const handleFirebaseSignOut = async () => {
     setProfileMenuOpen(false);
+    guestDemoModeRef.current = false;
     setGuestDemoMode(false);
+    try {
+      localStorage.removeItem('nexora_guest_session');
+      sessionStorage.removeItem('nexora_guest_session');
+    } catch {
+      // ignore storage errors
+    }
+    clearStoredAuthToken();
     setServerVerifiedAdmin(false);
     setCurrentUserProfile(null);
     setAdminUsers([]);
@@ -5628,21 +5956,25 @@ export default function App() {
     setActiveCloudProjectId(null);
     setActiveCloudProjectName('');
     setActiveNav('Code Editor');
-    // Scrub decrypted secrets and PIN state from memory on sign-out
+    // Scrub admin deployment tokens & PIN state from memory on sign-out while preserving user's saved personal AI keys
     pendingLegacyAdminKeysRef.current = null;
+    hydratedLocalVaultRef.current = false;
+    hydratedIdbMirrorRef.current = false;
+    cloudVaultSyncedUidRef.current = null;
+    setCloudVaultStatus('idle');
     sessionPinRef.current = '';
     setUnencryptedSecretsWarning(false);
     setSessionOnlySecretsWarning(false);
     setAllowUnencryptedKeyFallback(false);
-    setKeys((prev) => stripSecretsFromKeysConfig(prev, false));
-    setDraftKeys((prev) => stripSecretsFromKeysConfig(prev, false));
+    setKeys((prev) => stripSecretsFromKeysConfig(prev, false, true));
+    setDraftKeys((prev) => stripSecretsFromKeysConfig(prev, false, true));
     if (encryptedVault) {
       setVaultLocked(true);
     }
     if (firebaseBundle && firebaseUser) {
       await signOutFirebase(firebaseBundle);
     }
-    notify('info', 'Logged Out', 'Signed out, scrubbed active secrets from memory, and returned to Login.');
+    notify('info', 'Logged Out', 'Signed out cleanly. Personal saved AI keys remain intact locally.');
   };
 
   // Cloud Firestore Save / Open / Duplicate / Delete Handlers
@@ -5659,6 +5991,15 @@ export default function App() {
       if (isAdminUser) {
         openSettings();
       }
+      return;
+    }
+    if (!firebaseUser) {
+      notify(
+        'info',
+        'Sign In Required for Cloud Save',
+        'Guest projects stay saved locally. Google या Email से Sign In करने पर Cloud Firestore में सेव कर सकते हैं।',
+        { label: 'Sign In', onAction: handleFirebaseSignOut }
+      );
       return;
     }
     setCloudSaveName(
@@ -6005,6 +6346,7 @@ export default function App() {
           openrouterKey: draftKeys.openrouterKey.trim(),
           openrouterModel: draftKeys.openrouterModel.trim() || DEFAULT_OPENROUTER_MODEL,
           openrouterEnabled: draftKeys.openrouterEnabled,
+          customApiKeys: normalizeCustomApiKeysList(draftKeys.customApiKeys),
           puterEnabled: draftKeys.puterEnabled,
           pollinationsEnabled: draftKeys.pollinationsEnabled,
           autoFallback: draftKeys.autoFallback,
@@ -6023,7 +6365,7 @@ export default function App() {
       notify(
         'success',
         'Cloud AI Settings Saved',
-        'Saved your cloud AI providers, zero-key fallback toggles, and optional API keys locally in browser storage.'
+        'Saved all your API keys across browser storage, IndexedDB backup mirror, and encrypted Firebase Cloud Vault.'
       );
       return;
     }
@@ -6046,6 +6388,7 @@ export default function App() {
     setErrorNotice(null);
     const normalizedDraftKeys: ApiKeysConfig = {
       ...draftKeys,
+      customApiKeys: normalizeCustomApiKeysList(draftKeys.customApiKeys),
       localApiUrl: normalizePythonApiBaseUrl(draftKeys.localApiUrl),
       pythonApiUrl: normalizePythonApiBaseUrl(draftKeys.pythonApiUrl),
     };
@@ -6058,15 +6401,17 @@ export default function App() {
         setStorageQuotaWarning(prefsRes.errorMessage || 'Unable to save workspace preferences.');
       }
       writeUserCloudAiProvidersToStorage(normalizedDraftKeys);
+      void savePersistentKeysMirrorToIdb(JSON.stringify(normalizedDraftKeys));
+      void syncKeysToCloudVault(normalizedDraftKeys);
 
       const effectivePin = newPin || sessionPinRef.current;
       const webCryptoOk = isWebCryptoAvailable();
-      const containsSecrets = hasAnySecretTokens(draftKeys);
+      const containsSecrets = hasAnySecretTokens(normalizedDraftKeys);
       let saveOutcome: 'encrypted' | 'keystore-encrypted' | 'clean' | 'session-only' | 'unencrypted' =
         'clean';
 
       if (effectivePin && webCryptoOk) {
-        const vault = await encryptStringWithPin(JSON.stringify(draftKeys), effectivePin);
+        const vault = await encryptStringWithPin(JSON.stringify(normalizedDraftKeys), effectivePin);
         const writeRes = writeLocalStorageSafe(KEYS_STORAGE_KEY, JSON.stringify(vault));
         if (!writeRes.ok) {
           setStorageQuotaWarning(writeRes.errorMessage || 'Failed to save encrypted key vault.');
@@ -6082,7 +6427,7 @@ export default function App() {
       } else if (!containsSecrets) {
         const writeRes = writeLocalStorageSafe(
           KEYS_STORAGE_KEY,
-          JSON.stringify(stripSecretsFromKeysConfig(draftKeys, true))
+          JSON.stringify(stripSecretsFromKeysConfig(normalizedDraftKeys, true))
         );
         if (!writeRes.ok) {
           setStorageQuotaWarning(writeRes.errorMessage || 'Failed to save settings to localStorage.');
@@ -6095,7 +6440,9 @@ export default function App() {
         setSessionOnlySecretsWarning(false);
         saveOutcome = 'clean';
       } else {
-        const keystoreVault = await encryptStringWithBrowserKeystore(JSON.stringify(draftKeys));
+        const keystoreVault = await encryptStringWithBrowserKeystore(
+          JSON.stringify(normalizedDraftKeys)
+        );
         if (keystoreVault) {
           const writeRes = writeLocalStorageSafe(KEYS_STORAGE_KEY, JSON.stringify(keystoreVault));
           if (!writeRes.ok) {
@@ -6109,7 +6456,10 @@ export default function App() {
           setSessionOnlySecretsWarning(false);
           saveOutcome = 'keystore-encrypted';
         } else if (allowUnencryptedKeyFallback || !webCryptoOk) {
-          const writeRes = writeLocalStorageSafe(KEYS_STORAGE_KEY, JSON.stringify(draftKeys));
+          const writeRes = writeLocalStorageSafe(
+            KEYS_STORAGE_KEY,
+            JSON.stringify(normalizedDraftKeys)
+          );
           if (!writeRes.ok) {
             setStorageQuotaWarning(writeRes.errorMessage || 'Failed to save keys to localStorage.');
             throw new Error(writeRes.errorMessage || 'Failed to write keys to localStorage.');
@@ -6121,14 +6471,17 @@ export default function App() {
           setSessionOnlySecretsWarning(false);
           saveOutcome = 'unencrypted';
         } else {
-          // Browser keystore is unavailable in this context: persist ONLY non-secret config in localStorage
-          const writeRes = writeLocalStorageSafe(
-            KEYS_STORAGE_KEY,
-            JSON.stringify(stripSecretsFromKeysConfig(draftKeys, true))
-          );
-          if (!writeRes.ok) {
-            setStorageQuotaWarning(writeRes.errorMessage || 'Failed to save settings to localStorage.');
-            throw new Error(writeRes.errorMessage || 'Failed to write settings to localStorage.');
+          // Preserve existing vault in KEYS_STORAGE_KEY if present; secrets remain safely persisted in IDB mirror & Cloud Vault
+          const existingRaw = localStorage.getItem(KEYS_STORAGE_KEY);
+          if (!existingRaw) {
+            const writeRes = writeLocalStorageSafe(
+              KEYS_STORAGE_KEY,
+              JSON.stringify(stripSecretsFromKeysConfig(normalizedDraftKeys, true, true))
+            );
+            if (!writeRes.ok) {
+              setStorageQuotaWarning(writeRes.errorMessage || 'Failed to save settings to localStorage.');
+              throw new Error(writeRes.errorMessage || 'Failed to write settings to localStorage.');
+            }
           }
           setEncryptedVault(null);
           setBrowserKeystoreActive(false);
@@ -6149,7 +6502,7 @@ export default function App() {
         const idToken = await getFirebaseIdToken(firebaseBundle).catch(() => null);
         if (idToken) {
           await Promise.all([
-            fetch('/api/admin/master-key', {
+            fetch(resolveBackendUrl('/api/admin/master-key'), {
               method: 'POST',
               credentials: 'same-origin',
               headers: {
@@ -6281,6 +6634,11 @@ export default function App() {
   };
 
   const handleClearSettings = () => {
+    setClearKeysConfirmOpen(true);
+  };
+
+  const executeConfirmedClearKeys = async () => {
+    setClearKeysConfirmOpen(false);
     pendingLegacyAdminKeysRef.current = null;
     sessionPinRef.current = '';
     setEncryptedVault(null);
@@ -6294,16 +6652,246 @@ export default function App() {
     setPinDraftConfirm('');
     setDraftKeys(DEFAULT_KEYS);
     setKeys(DEFAULT_KEYS);
+    setCloudVaultStatus('idle');
     void clearBrowserKeystoreKey();
+    void clearPersistentKeysMirrorFromIdb();
+    if (firebaseBundle && firebaseUser) {
+      void deleteUserApiVaultFromFirestore(firebaseBundle, firebaseUser.uid).catch(() => undefined);
+    }
     try {
       localStorage.removeItem(KEYS_STORAGE_KEY);
       localStorage.removeItem(USER_AI_PROVIDERS_STORAGE_KEY);
-      notify('info', 'Keys Cleared', 'Removed saved API keys and encrypted vault from localStorage.');
+      notify(
+        'info',
+        'All Keys Cleared',
+        'Removed saved API keys from browser storage, IndexedDB mirror, and Firebase Cloud Vault.'
+      );
     } catch (err: unknown) {
       notify(
         'error',
         'Storage Clear Failed',
         err instanceof Error ? err.message : 'Could not remove saved keys from browser localStorage.'
+      );
+    }
+  };
+
+  const applyKeysMutationImmediately = useCallback(
+    (mutator: (prev: ApiKeysConfig) => ApiKeysConfig) => {
+      const nextRaw = mutator(draftKeys);
+      const normalizedNext: ApiKeysConfig = {
+        ...nextRaw,
+        customApiKeys: normalizeCustomApiKeysList(nextRaw.customApiKeys),
+      };
+      const safeNext = isAdminUser
+        ? normalizedNext
+        : stripSecretsFromKeysConfig(normalizedNext, false, true);
+      setDraftKeys(safeNext);
+      setKeys(safeNext);
+      void persistKeysConfig(safeNext);
+      return safeNext;
+    },
+    [draftKeys, isAdminUser, persistKeysConfig]
+  );
+
+  const handleAddCustomApiKey = () => {
+    const cleanKey = newCustomKeyValue.trim();
+    if (!cleanKey) {
+      notify('warning', 'API Key Required', 'Paste or enter an API key before saving.');
+      return;
+    }
+    const cleanEndpoint = newCustomKeyEndpoint.trim();
+    if (newCustomKeyProvider === 'openai-compatible') {
+      if (!cleanEndpoint || !cleanEndpoint.startsWith('https://')) {
+        notify(
+          'warning',
+          'Valid HTTPS Base URL Required',
+          'OpenAI-compatible endpoints must start with https:// (for example https://api.openai.com/v1).'
+        );
+        return;
+      }
+    }
+    const nextNumber = draftKeys.customApiKeys.length + 1;
+    const providerLabelMap: Record<CustomApiKeyProviderType, string> = {
+      gemini: 'Gemini Key',
+      groq: 'Groq Key',
+      cerebras: 'Cerebras Key',
+      deepseek: 'DeepSeek Key',
+      openrouter: 'OpenRouter Key',
+      'openai-compatible': 'Custom AI Endpoint',
+      'custom-service': 'Service Key',
+    };
+    const entry: CustomApiKeyEntry = {
+      id: createCustomApiKeyId(),
+      name: newCustomKeyName.trim() || `${providerLabelMap[newCustomKeyProvider]} #${nextNumber}`,
+      providerType: newCustomKeyProvider,
+      apiKey: cleanKey,
+      endpointUrl: cleanEndpoint,
+      model: newCustomKeyModel.trim(),
+      enabled: true,
+      useForAiFallback: newCustomKeyProvider === 'custom-service' ? false : newCustomKeyUseFallback,
+      updatedAt: new Date().toISOString(),
+    };
+    applyKeysMutationImmediately((prev) => ({
+      ...prev,
+      customApiKeys: [...prev.customApiKeys, entry],
+    }));
+    setNewCustomKeyName('');
+    setNewCustomKeyValue('');
+    setNewCustomKeyEndpoint('');
+    setNewCustomKeyModel('');
+    setNewCustomKeyUseFallback(true);
+    setShowAddCustomKeyForm(false);
+    notify(
+      'success',
+      'API Key Saved Permanently',
+      `"${entry.name}" added and backed up across local storage, IndexedDB mirror, and encrypted Cloud Vault.`
+    );
+  };
+
+  const handleToggleCustomKeyEnabled = (id: string) => {
+    applyKeysMutationImmediately((prev) => ({
+      ...prev,
+      customApiKeys: prev.customApiKeys.map((entry) =>
+        entry.id === id ? { ...entry, enabled: !entry.enabled } : entry
+      ),
+    }));
+  };
+
+  const handleToggleCustomKeyFallback = (id: string) => {
+    applyKeysMutationImmediately((prev) => ({
+      ...prev,
+      customApiKeys: prev.customApiKeys.map((entry) =>
+        entry.id === id && entry.providerType !== 'custom-service'
+          ? { ...entry, useForAiFallback: !entry.useForAiFallback }
+          : entry
+      ),
+    }));
+  };
+
+  const handleDeleteCustomApiKey = (id: string) => {
+    const target = draftKeys.customApiKeys.find((entry) => entry.id === id);
+    applyKeysMutationImmediately((prev) => ({
+      ...prev,
+      customApiKeys: prev.customApiKeys.filter((entry) => entry.id !== id),
+    }));
+    notify('info', 'API Key Removed', `Removed "${target?.name || 'key'}" from your saved list.`);
+  };
+
+  const handleTestCustomApiKey = async (entry: CustomApiKeyEntry) => {
+    if (entry.providerType === 'custom-service') {
+      setCustomKeyTestStatus((prev) => ({
+        ...prev,
+        [entry.id]: {
+          status: 'valid',
+          message: `Saved (${entry.apiKey.trim().length} chars) — ready for export/app integration`,
+        },
+      }));
+      return;
+    }
+
+    setCustomKeyTestStatus((prev) => ({
+      ...prev,
+      [entry.id]: { status: 'checking', message: 'Testing endpoint...' },
+    }));
+    try {
+      const idToken =
+        firebaseBundle && firebaseUser
+          ? await getFirebaseIdToken(firebaseBundle).catch(() => null)
+          : null;
+      const fbApiKey = keys.firebaseConfig.apiKey.trim();
+      const res = await fetch(resolveBackendUrl('/api/health/ai'), {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+          ...(fbApiKey ? { 'X-Firebase-Api-Key': fbApiKey } : {}),
+        },
+        body: JSON.stringify({
+          provider: entry.providerType,
+          apiKey: entry.apiKey,
+          ...(entry.endpointUrl ? { endpointUrl: entry.endpointUrl } : {}),
+          ...(entry.model ? { model: entry.model } : {}),
+          ...(idToken ? { firebaseIdToken: idToken } : {}),
+          ...(fbApiKey ? { firebaseApiKey: fbApiKey } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        valid?: boolean;
+        latencyMs?: number;
+        message?: string;
+        error?: string;
+      };
+      setCustomKeyTestStatus((prev) => ({
+        ...prev,
+        [entry.id]: {
+          status: data.valid ? 'valid' : 'error',
+          message: String(data.message || data.error || `HTTP ${res.status}`),
+          ...(typeof data.latencyMs === 'number' ? { latencyMs: data.latencyMs } : {}),
+        },
+      }));
+    } catch (err) {
+      setCustomKeyTestStatus((prev) => ({
+        ...prev,
+        [entry.id]: {
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Connection failed',
+        },
+      }));
+    }
+  };
+
+  const handleExportKeysBackup = () => {
+    const sourceKeys = isAdminUser
+      ? draftKeys
+      : stripSecretsFromKeysConfig(draftKeys, false, true);
+    const json = buildSerializableKeysBackupJson(sourceKeys);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(`nexora-api-keys-backup-${dateStamp}.json`, json, 'application/json');
+    notify(
+      'success',
+      'Backup Downloaded',
+      `Exported ${countAllSavedApiKeys(sourceKeys, isAdminUser)} saved keys safely to JSON backup.`
+    );
+  };
+
+  const handleImportKeysBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      const parsedBackup = parseKeysBackupImportJson(rawText);
+      if (!parsedBackup) {
+        notify(
+          'error',
+          'Invalid Backup File',
+          'Selected file is not a valid NEXORA API keys JSON backup.'
+        );
+        return;
+      }
+      const safeIncoming = isAdminUser
+        ? parsedBackup
+        : stripSecretsFromKeysConfig(parsedBackup, false, true);
+      const merged = mergeApiKeysNonDestructive(draftKeys, safeIncoming, {
+        preferIncomingSecrets: false,
+      });
+      const safeMerged = isAdminUser
+        ? merged
+        : stripSecretsFromKeysConfig(merged, false, true);
+      setDraftKeys(safeMerged);
+      setKeys(safeMerged);
+      await persistKeysConfig(safeMerged);
+      notify(
+        'success',
+        'Backup Merged & Saved',
+        `Restored backup cleanly (${countAllSavedApiKeys(safeMerged, isAdminUser)} total keys active without overwriting existing keys).`
+      );
+    } catch (err) {
+      notify(
+        'error',
+        'Backup Import Failed',
+        err instanceof Error ? err.message : 'Unable to read the backup file.'
       );
     }
   };
@@ -7063,7 +7651,7 @@ export default function App() {
 
       let deployResponse: Response;
       if (provider === 'vercel') {
-        deployResponse = await fetch('/api/deploy/vercel', {
+        deployResponse = await fetch(resolveBackendUrl('/api/deploy/vercel'), {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -7083,7 +7671,7 @@ export default function App() {
         });
       } else {
         const zipBase64 = await blobToBase64(builtZip.blob);
-        deployResponse = await fetch('/api/deploy/netlify', {
+        deployResponse = await fetch(resolveBackendUrl('/api/deploy/netlify'), {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -7521,7 +8109,7 @@ export default function App() {
       const idToken = await getFirebaseIdToken(firebaseBundle).catch(() => null);
       if (idToken) {
         const targetEmail = adminUsers.find((u) => u.uid === uid)?.email;
-        await fetch('/api/admin/user-status', {
+        await fetch(resolveBackendUrl('/api/admin/user-status'), {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -7567,7 +8155,7 @@ export default function App() {
       const idToken = await getFirebaseIdToken(firebaseBundle).catch(() => null);
       if (idToken) {
         const targetEmail = adminUsers.find((u) => u.uid === uid)?.email;
-        await fetch('/api/admin/user-status', {
+        await fetch(resolveBackendUrl('/api/admin/user-status'), {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -7636,7 +8224,7 @@ export default function App() {
 
       const idToken = await getFirebaseIdToken(firebaseBundle);
       if (idToken) {
-        const res = await fetch('/api/admin/master-key', {
+        const res = await fetch(resolveBackendUrl('/api/admin/master-key'), {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
@@ -8768,13 +9356,17 @@ export default function App() {
           onClick={handleGoogleSignIn}
           className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-[#131d42] hover:bg-[#1a2759] disabled:opacity-50 border border-indigo-500/30 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
         >
-          <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              fill="#EA4335"
-              d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"
-            />
-          </svg>
-          <span>Continue with Google</span>
+          {authBusy ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-300" />
+          ) : (
+            <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#EA4335"
+                d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"
+              />
+            </svg>
+          )}
+          <span>{authBusy ? 'Signing in...' : 'Continue with Google'}</span>
         </button>
       </div>
 
@@ -8782,28 +9374,32 @@ export default function App() {
         <input
           type="email"
           required
+          disabled={authBusy}
           value={authEmail}
           onChange={(e) => setAuthEmail(e.target.value)}
           placeholder="Email address"
           aria-label="Email address"
-          className="bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500"
+          className="bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none disabled:opacity-60 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500"
         />
         <input
           type="password"
           required
           minLength={6}
+          disabled={authBusy}
           value={authPassword}
           onChange={(e) => setAuthPassword(e.target.value)}
           placeholder="Password (min 6 chars)"
           aria-label="Password"
-          className="bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500"
+          className="bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none disabled:opacity-60 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500"
         />
         <button
           type="submit"
           disabled={authBusy || !firebaseBundle}
           className="flex items-center justify-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
         >
-          {authMode === 'signup' ? (
+          {authBusy ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          ) : authMode === 'signup' ? (
             <UserPlus className="w-3.5 h-3.5" />
           ) : (
             <LogIn className="w-3.5 h-3.5" />
@@ -9043,6 +9639,22 @@ export default function App() {
               </div>
             ) : (
               <>
+                {/* Prominent Instant Guest / Local User Option at Top (visible without scrolling on mobile APK) */}
+                <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/35 space-y-1.5">
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={handleContinueAsGuestDemo}
+                    className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-xs sm:text-sm font-semibold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 shadow-md shadow-emerald-900/30 transition-all cursor-pointer"
+                  >
+                    <User className="w-4 h-4 text-white shrink-0" />
+                    <span>Continue as Guest / Local User (बिना लॉगिन चलाएँ)</span>
+                  </button>
+                  <p className="text-[10px] text-center text-emerald-200/80">
+                    APK व Web में ऑफलाइन/लोकल API Keys सुरक्षित रहेंगी — बिना सर्वर के तुरंत चलाएँ।
+                  </p>
+                </div>
+
                 {!firebaseConfigured && vaultLocked && encryptedVault && (
                   <div className="p-3 rounded-xl bg-amber-950/35 border border-amber-500/35 flex items-center justify-between gap-3">
                     <div className="text-[11px] text-amber-200">
@@ -9270,7 +9882,9 @@ export default function App() {
                         disabled={authBusy || !firebaseBundle}
                         className="w-full flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold text-white bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-500 hover:to-blue-500 disabled:opacity-50 shadow-md shadow-indigo-500/20 transition-all cursor-pointer"
                       >
-                        {authMode === 'signup' ? (
+                        {authBusy ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : authMode === 'signup' ? (
                           <UserPlus className="w-4 h-4" />
                         ) : (
                           <LogIn className="w-4 h-4" />
@@ -9301,16 +9915,26 @@ export default function App() {
                       onClick={handleGoogleSignIn}
                       className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-lg text-sm font-semibold text-white bg-[#131d42] hover:bg-[#1a2759] disabled:opacity-50 border border-indigo-500/30 transition-colors cursor-pointer"
                     >
-                      <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
-                        <path
-                          fill="#EA4335"
-                          d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"
-                        />
-                      </svg>
-                      <span>Continue with Google</span>
+                      {authBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-blue-300" />
+                      ) : (
+                        <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                          <path
+                            fill="#EA4335"
+                            d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"
+                          />
+                        </svg>
+                      )}
+                      <span>
+                        {authBusy
+                          ? 'Connecting Google Sign-In...'
+                          : isCapacitorNativeApp()
+                            ? 'Continue with Google (Android Native)'
+                            : 'Continue with Google'}
+                      </span>
                     </button>
 
-                    {/* Only available when Firebase Auth is NOT configured yet */}
+                    {/* Firebase Config Helper when not yet connected */}
                     {!firebaseConfigured && (
                       <div className="pt-3 border-t border-indigo-500/20 space-y-3">
                         <div className="p-3 rounded-xl bg-[#060918] border border-indigo-500/20 space-y-2">
@@ -9355,16 +9979,12 @@ export default function App() {
                             </form>
                           )}
                         </div>
-
-                        <button
-                          type="button"
-                          onClick={handleContinueAsGuestDemo}
-                          className="w-full py-2.5 px-4 rounded-lg text-xs font-semibold text-slate-200 bg-[#0d142d] hover:bg-[#141e44] border border-indigo-500/25 transition-colors cursor-pointer"
-                        >
-                          Continue as Guest / Demo
-                        </button>
                       </div>
                     )}
+
+                    <p className="text-[10px] text-center text-slate-400 pt-1">
+                      Saved API keys persist safely across Guest &amp; Firebase sessions unless deleted by you.
+                    </p>
                   </>
                 )}
               </>
@@ -10058,7 +10678,7 @@ export default function App() {
                       className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
                     >
                       <LogOut className="w-3.5 h-3.5 text-rose-400" />
-                      <span>Logout</span>
+                      <span>{firebaseUser ? 'Logout' : 'Sign In / Switch Account'}</span>
                     </button>
                   </div>
                 </div>
@@ -13905,7 +14525,7 @@ export default function App() {
                       ? await getFirebaseIdToken(firebaseBundle).catch(() => null)
                       : null;
                   const fbApiKey = keys.firebaseConfig.apiKey.trim();
-                  const res = await fetch('/api/website-builder/assist', {
+                  const res = await fetch(resolveBackendUrl('/api/website-builder/assist'), {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers: {
@@ -13928,6 +14548,9 @@ export default function App() {
                         deepseek: keys.deepseekKey,
                         openrouter: keys.openrouterKey,
                       },
+                      ...(buildCustomAiKeysPayload()
+                        ? { customApiKeys: buildCustomAiKeysPayload() }
+                        : {}),
                       ...(idToken ? { firebaseIdToken: idToken } : {}),
                       ...(fbApiKey ? { firebaseApiKey: fbApiKey } : {}),
                     }),
@@ -13956,7 +14579,7 @@ export default function App() {
                 }
               }}
               onTestDatabaseConnection={async ({ engine, connectionUrl }) => {
-                const res = await fetch('/api/database/test-connection', {
+                const res = await fetch(resolveBackendUrl('/api/database/test-connection'), {
                   method: 'POST',
                   credentials: 'same-origin',
                   headers: { 'Content-Type': 'application/json' },
@@ -14063,7 +14686,7 @@ export default function App() {
                       ? await getFirebaseIdToken(firebaseBundle).catch(() => null)
                       : null;
                   const fbApiKey = keys.firebaseConfig.apiKey.trim();
-                  const res = await fetch('/api/android-builder/assist', {
+                  const res = await fetch(resolveBackendUrl('/api/android-builder/assist'), {
                     method: 'POST',
                     credentials: 'same-origin',
                     headers: {
@@ -14087,6 +14710,9 @@ export default function App() {
                         deepseek: keys.deepseekKey,
                         openrouter: keys.openrouterKey,
                       },
+                      ...(buildCustomAiKeysPayload()
+                        ? { customApiKeys: buildCustomAiKeysPayload() }
+                        : {}),
                       ...(idToken ? { firebaseIdToken: idToken } : {}),
                       ...(fbApiKey ? { firebaseApiKey: fbApiKey } : {}),
                     }),
@@ -14118,7 +14744,7 @@ export default function App() {
                 }
               }}
               onTestDatabaseConnection={async ({ engine, connectionUrl }) => {
-                const res = await fetch('/api/database/test-connection', {
+                const res = await fetch(resolveBackendUrl('/api/database/test-connection'), {
                   method: 'POST',
                   credentials: 'same-origin',
                   headers: { 'Content-Type': 'application/json' },
@@ -14418,19 +15044,38 @@ export default function App() {
                     <Globe className="w-3.5 h-3.5 text-indigo-300" />
                     <span>Cloud-Only Multi-AI Status</span>
                   </span>
-                  {isAdminUser && (
-                    <span className="text-[11px] font-mono text-emerald-300">
-                      {encryptedVault || sessionPinRef.current
-                        ? 'Vault: PIN-Encrypted (AES-256-GCM)'
-                        : browserKeystoreActive
-                          ? 'Vault: Auto-Encrypted Keystore'
-                          : hasAnySecretTokens(draftKeys)
-                            ? sessionOnlySecretsWarning
-                              ? 'Vault: Session Memory Only'
-                              : 'Vault: Unencrypted Fallback'
-                            : 'Vault: Ready'}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                        cloudVaultStatus === 'synced'
+                          ? 'bg-emerald-950/50 border-emerald-500/35 text-emerald-300'
+                          : cloudVaultStatus === 'syncing'
+                            ? 'bg-blue-950/50 border-blue-500/35 text-blue-300'
+                            : 'bg-[#0b1128] border-indigo-500/25 text-indigo-200'
+                      }`}
+                    >
+                      {firebaseUser
+                        ? cloudVaultStatus === 'synced'
+                          ? 'Cloud Vault + IDB Synced'
+                          : cloudVaultStatus === 'syncing'
+                            ? 'Syncing Cloud Vault...'
+                            : 'Cloud + IDB Backup Ready'
+                        : 'IndexedDB Mirror Active'}
                     </span>
-                  )}
+                    {isAdminUser && (
+                      <span className="text-[11px] font-mono text-emerald-300">
+                        {encryptedVault || sessionPinRef.current
+                          ? 'Vault: PIN-Encrypted (AES-256-GCM)'
+                          : browserKeystoreActive
+                            ? 'Vault: Auto-Encrypted Keystore'
+                            : hasAnySecretTokens(draftKeys)
+                              ? sessionOnlySecretsWarning
+                                ? 'Vault: IndexedDB + Cloud Mirror'
+                                : 'Vault: Unencrypted Fallback'
+                              : 'Vault: Ready'}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-[11px]">
                   <span className="text-slate-400">Online Sources:</span>
@@ -15311,8 +15956,356 @@ export default function App() {
                 </div>
 
                 <p className="text-[11px] text-slate-400">
-                  All optional keys stay in browser <span className="font-mono text-slate-300">localStorage</span>. Leave keys blank anytime to use built-in zero-key Puter.js &amp; Pollinations cloud routing.
+                  All keys auto-backup across <span className="font-mono text-slate-300">localStorage</span>, <span className="font-mono text-slate-300">IndexedDB</span>, and your encrypted <span className="font-mono text-slate-300">Firebase Cloud Vault</span> so updates never wipe them.
                 </p>
+              </div>
+
+              {/* Unlimited API Keys, Custom Endpoints & Lossless Backup */}
+              <div className="p-4 rounded-xl bg-[#060918] border border-indigo-500/30 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Unlimited API Keys &amp; Custom Endpoints</span>
+                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono text-emerald-300">
+                        {draftKeys.customApiKeys.length} added
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Add unlimited extra keys for Gemini, Groq, Cerebras, DeepSeek, OpenRouter, custom OpenAI-compatible AI APIs, or external service keys.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleExportKeysBackup}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0b1128] hover:bg-[#131d42] border border-indigo-500/25 text-[11px] text-slate-200 cursor-pointer"
+                    >
+                      <Download className="w-3 h-3 text-blue-400" />
+                      <span>Export JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => keysImportInputRef.current?.click()}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#0b1128] hover:bg-[#131d42] border border-indigo-500/25 text-[11px] text-slate-200 cursor-pointer"
+                    >
+                      <Upload className="w-3 h-3 text-emerald-400" />
+                      <span>Import JSON</span>
+                    </button>
+                    <input
+                      ref={keysImportInputRef}
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={handleImportKeysBackupFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAddCustomKeyForm((v) => !v)}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-[11px] font-semibold text-white cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Key</span>
+                    </button>
+                  </div>
+                </div>
+
+                {showAddCustomKeyForm && (
+                  <div className="p-3.5 rounded-lg bg-[#0b1128] border border-blue-500/35 space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="space-y-1">
+                        <label htmlFor="custom-key-name-input" className="text-[11px] text-slate-300">
+                          Key Name / Label
+                        </label>
+                        <input
+                          id="custom-key-name-input"
+                          type="text"
+                          value={newCustomKeyName}
+                          onChange={(e) => setNewCustomKeyName(e.target.value)}
+                          placeholder="e.g. Gemini Backup #2 or OpenAI GPT"
+                          className="w-full bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-600"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="custom-key-provider-select" className="text-[11px] text-slate-300">
+                          Provider / Type
+                        </label>
+                        <select
+                          id="custom-key-provider-select"
+                          value={newCustomKeyProvider}
+                          onChange={(e) =>
+                            setNewCustomKeyProvider(e.target.value as CustomApiKeyProviderType)
+                          }
+                          className="w-full bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                        >
+                          <option value="gemini">Google Gemini (Extra / Rotation Key)</option>
+                          <option value="groq">Groq (Extra / Rotation Key)</option>
+                          <option value="cerebras">Cerebras (Extra / Rotation Key)</option>
+                          <option value="deepseek">DeepSeek (Extra / Rotation Key)</option>
+                          <option value="openrouter">OpenRouter (Extra / Rotation Key)</option>
+                          <option value="openai-compatible">
+                            Custom OpenAI-Compatible Endpoint (OpenAI, Together, Mistral...)
+                          </option>
+                          <option value="custom-service">Other App / Service API Key</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor="custom-key-secret-input" className="text-[11px] text-slate-300">
+                        API Key Value
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          id="custom-key-secret-input"
+                          type="password"
+                          value={newCustomKeyValue}
+                          onChange={(e) => setNewCustomKeyValue(e.target.value)}
+                          placeholder="Paste your API key here..."
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="flex-1 bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handlePasteSecretField('custom-key-secret-input', 'Custom API Key', (val) =>
+                              setNewCustomKeyValue(val)
+                            )
+                          }
+                          className="px-2.5 py-1.5 rounded-lg bg-[#060918] hover:bg-[#131d42] border border-indigo-500/25 text-xs text-slate-300 flex items-center gap-1 cursor-pointer"
+                        >
+                          <ClipboardPaste className="w-3.5 h-3.5" />
+                          <span>Paste</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {newCustomKeyProvider === 'openai-compatible' && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label htmlFor="custom-key-endpoint-input" className="text-[11px] text-slate-300">
+                            HTTPS Base URL
+                          </label>
+                          <input
+                            id="custom-key-endpoint-input"
+                            type="url"
+                            value={newCustomKeyEndpoint}
+                            onChange={(e) => setNewCustomKeyEndpoint(e.target.value)}
+                            placeholder="https://api.openai.com/v1"
+                            spellCheck={false}
+                            className="w-full bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label htmlFor="custom-key-model-input" className="text-[11px] text-slate-300">
+                            Model ID
+                          </label>
+                          <input
+                            id="custom-key-model-input"
+                            type="text"
+                            value={newCustomKeyModel}
+                            onChange={(e) => setNewCustomKeyModel(e.target.value)}
+                            placeholder="gpt-4o-mini"
+                            spellCheck={false}
+                            className="w-full bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {newCustomKeyProvider !== 'openai-compatible' &&
+                      newCustomKeyProvider !== 'custom-service' && (
+                        <div className="space-y-1">
+                          <label htmlFor="custom-key-override-model" className="text-[11px] text-slate-300">
+                            Optional Model Override (leave blank for provider default)
+                          </label>
+                          <input
+                            id="custom-key-override-model"
+                            type="text"
+                            value={newCustomKeyModel}
+                            onChange={(e) => setNewCustomKeyModel(e.target.value)}
+                            placeholder="Optional model ID..."
+                            spellCheck={false}
+                            className="w-full bg-[#060918] border border-indigo-500/25 focus:border-blue-500 focus:outline-none rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-600"
+                          />
+                        </div>
+                      )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      {newCustomKeyProvider !== 'custom-service' ? (
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={newCustomKeyUseFallback}
+                            onChange={(e) => setNewCustomKeyUseFallback(e.target.checked)}
+                            className="rounded border-indigo-500/40 bg-[#060918] text-blue-500 focus:ring-blue-500"
+                          />
+                          <span>Use automatically in AI generation &amp; fallback rotation</span>
+                        </label>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">
+                          Stored securely for your external service integration
+                        </span>
+                      )}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowAddCustomKeyForm(false)}
+                          className="px-3 py-1.5 rounded-lg bg-[#060918] hover:bg-[#131d42] border border-indigo-500/20 text-[11px] text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleAddCustomApiKey}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          Save Key Permanently
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {draftKeys.customApiKeys.length === 0 ? (
+                  <div className="px-3 py-2.5 rounded-lg bg-[#0b1128]/70 border border-dashed border-indigo-500/25 text-[11px] text-slate-400">
+                    No extra keys added yet. Click <span className="text-slate-200 font-semibold">+ Add Key</span> anytime to add unlimited backup keys or custom endpoints.
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                    {draftKeys.customApiKeys.map((entry) => {
+                      const revealed = Boolean(customKeyVisibility[entry.id]);
+                      const testInfo = customKeyTestStatus[entry.id];
+                      return (
+                        <div
+                          key={entry.id}
+                          className="p-2.5 rounded-lg bg-[#0b1128] border border-indigo-500/20 flex flex-col gap-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span className="text-xs font-semibold text-white truncate max-w-[180px]">
+                                {entry.name}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/25 text-[10px] font-mono text-indigo-200">
+                                {entry.providerType}
+                              </span>
+                              {entry.model && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#060918] border border-slate-700 text-[10px] font-mono text-slate-300">
+                                  {entry.model}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {entry.providerType !== 'custom-service' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCustomKeyFallback(entry.id)}
+                                  className={`px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer ${
+                                    entry.useForAiFallback
+                                      ? 'bg-blue-500/15 border-blue-400/35 text-blue-200'
+                                      : 'bg-[#060918] border-slate-700 text-slate-400'
+                                  }`}
+                                >
+                                  {entry.useForAiFallback ? 'Auto-Rotate On' : 'Manual Only'}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleToggleCustomKeyEnabled(entry.id)}
+                                className={`px-2 py-0.5 rounded border text-[10px] font-medium cursor-pointer ${
+                                  entry.enabled
+                                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                                    : 'bg-slate-800/70 border-slate-700 text-slate-400'
+                                }`}
+                              >
+                                {entry.enabled ? 'Active' : 'Paused'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTestCustomApiKey(entry)}
+                                disabled={testInfo?.status === 'checking'}
+                                className="px-2 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-400/30 text-[10px] text-indigo-100 cursor-pointer disabled:opacity-60"
+                              >
+                                {testInfo?.status === 'checking' ? 'Testing...' : 'Test'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomApiKey(entry.id)}
+                                title="Remove API key"
+                                className="p-1 rounded bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/25 text-rose-300 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                              <span className="truncate text-slate-300 bg-[#060918] border border-indigo-500/15 rounded px-2 py-0.5 max-w-[260px]">
+                                {revealed
+                                  ? entry.apiKey
+                                  : `${entry.apiKey.slice(0, 6)}••••••••${entry.apiKey.slice(-4)}`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCustomKeyVisibility((prev) => ({
+                                    ...prev,
+                                    [entry.id]: !prev[entry.id],
+                                  }))
+                                }
+                                title={revealed ? 'Hide key' : 'Show key'}
+                                className="p-1 rounded bg-[#060918] hover:bg-[#131d42] border border-indigo-500/20 text-slate-300 cursor-pointer"
+                              >
+                                {revealed ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopySecretField(
+                                    `custom-${entry.id}`,
+                                    `custom-key-${entry.id}`,
+                                    entry.apiKey,
+                                    entry.name
+                                  )
+                                }
+                                title="Copy key"
+                                className="p-1 rounded bg-[#060918] hover:bg-[#131d42] border border-indigo-500/20 text-slate-300 cursor-pointer"
+                              >
+                                {copiedSecretField === `custom-${entry.id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                              </button>
+                            </div>
+                            {entry.endpointUrl && (
+                              <span className="text-[10px] text-slate-400 truncate max-w-[220px]">
+                                {entry.endpointUrl}
+                              </span>
+                            )}
+                          </div>
+
+                          {testInfo && (
+                            <div
+                              className={`text-[10px] font-mono px-2 py-1 rounded border ${
+                                testInfo.status === 'valid'
+                                  ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
+                                  : testInfo.status === 'checking'
+                                    ? 'bg-blue-950/40 border-blue-500/30 text-blue-300'
+                                    : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
+                              }`}
+                            >
+                              {testInfo.message}
+                              {typeof testInfo.latencyMs === 'number' ? ` (${testInfo.latencyMs}ms)` : ''}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {/* Environment-Aware Backend & API Connection (localhost + HTTPS) */}
@@ -17589,6 +18582,56 @@ export default function App() {
                 >
                   <Eraser className="w-3.5 h-3.5" />
                   <span>Clear All Code</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Clear All API Keys Modal */}
+      {clearKeysConfirmOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-[#0b1128] border border-rose-500/40 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-rose-500/20 flex items-center justify-between bg-[#080d1e]">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-5 h-5 text-rose-400" />
+                <h2 className="text-sm font-semibold text-white">Clear All Saved API Keys?</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClearKeysConfirmOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-[#131d42] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-300 leading-relaxed">
+                This will permanently remove all saved API keys ({savedKeysCount} active) from browser storage, IndexedDB backup mirror, and your encrypted Cloud Vault. You may want to export a JSON backup first.
+              </p>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportKeysBackup}
+                  className="px-3 py-2 text-xs font-medium text-blue-200 bg-blue-500/15 hover:bg-blue-500/25 border border-blue-400/30 rounded-lg cursor-pointer"
+                >
+                  Export Backup First
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClearKeysConfirmOpen(false)}
+                  className="px-4 py-2 text-xs font-medium text-slate-300 bg-[#131d42] hover:bg-[#192657] rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void executeConfirmedClearKeys()}
+                  className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-500 rounded-lg cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete All Keys</span>
                 </button>
               </div>
             </div>

@@ -147,6 +147,63 @@ service cloud.firestore {
         && data.updatedAt == request.time;
     }
 
+    function isValidUserApiKeyVault(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'version',
+          'encrypted',
+          'mode',
+          'kdf',
+          'iterations',
+          'saltB64',
+          'ivB64',
+          'ciphertextB64',
+          'keyCount',
+          'updatedAtMs',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'version',
+          'encrypted',
+          'mode',
+          'kdf',
+          'iterations',
+          'saltB64',
+          'ivB64',
+          'ciphertextB64',
+          'keyCount',
+          'updatedAtMs',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.version is int
+        && data.version == 3
+        && data.encrypted is bool
+        && data.encrypted == true
+        && data.mode == 'firebase-uid-aes-gcm'
+        && data.kdf == 'PBKDF2-SHA256'
+        && data.iterations is int
+        && data.iterations >= 50000
+        && data.iterations <= 500000
+        && data.saltB64 is string
+        && data.saltB64.size() >= 1
+        && data.saltB64.size() <= 128
+        && data.ivB64 is string
+        && data.ivB64.size() >= 1
+        && data.ivB64.size() <= 64
+        && data.ciphertextB64 is string
+        && data.ciphertextB64.size() >= 1
+        && data.ciphertextB64.size() <= 120000
+        && data.keyCount is int
+        && data.keyCount >= 0
+        && data.keyCount <= 500
+        && data.updatedAtMs is number
+        && data.updatedAt == request.time;
+    }
+
     function isValidMasterConfig(data) {
       return data.keys().hasAll([
           'dailyFreeQuota',
@@ -179,7 +236,7 @@ service cloud.firestore {
         && data.sharedFallbackEnabled is bool
         && data.allowSharedFallbackForFree is bool
         && data.allowSharedFallbackForPro is bool
-        && data.sharedFallbackProvider in ['gemini', 'openai', 'openrouter']
+        && data.sharedFallbackProvider in ['gemini', 'groq', 'cerebras', 'deepseek', 'openrouter']
         && data.sharedOpenrouterModel is string
         && data.sharedOpenrouterModel.size() >= 1
         && data.sharedOpenrouterModel.size() <= 160
@@ -342,6 +399,41 @@ service cloud.firestore {
           'updatedAt'
         ]);
       allow delete: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+    }
+
+    // 1b. Strictly Owner-Only Encrypted User API Key Vault (/users/{userId}/vault/api_keys)
+    match /users/{userId}/vault/{vaultId} {
+      allow get: if isValidId(userId) && vaultId == 'api_keys' && isOwner(userId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && vaultId == 'api_keys'
+        && isOwner(userId)
+        && isOwnerNotBlocked(userId)
+        && isValidUserApiKeyVault(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && vaultId == 'api_keys'
+        && isOwner(userId)
+        && isOwnerNotBlocked(userId)
+        && isValidUserApiKeyVault(incoming(), userId)
+        && incoming().uid == existing().uid
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'version',
+          'encrypted',
+          'mode',
+          'kdf',
+          'iterations',
+          'saltB64',
+          'ivB64',
+          'ciphertextB64',
+          'keyCount',
+          'updatedAtMs',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId) && vaultId == 'api_keys' && isOwner(userId);
     }
 
     // Admin collectionGroup read across all user projects

@@ -34,6 +34,28 @@ export interface ServerEnvProvidersStatus {
   openrouter: boolean;
 }
 
+export type CustomApiKeyProviderType =
+  | 'gemini'
+  | 'groq'
+  | 'cerebras'
+  | 'deepseek'
+  | 'openrouter'
+  | 'openai-compatible'
+  | 'custom-service';
+
+export interface CustomApiKeyEntry {
+  id: string;
+  name: string;
+  providerType: CustomApiKeyProviderType;
+  apiKey: string;
+  endpointUrl: string;
+  model: string;
+  enabled: boolean;
+  useForAiFallback: boolean;
+  notes?: string;
+  updatedAt: string;
+}
+
 export interface ApiKeysConfig {
   aiProvider: AiProvider;
   geminiKey: string;
@@ -51,6 +73,7 @@ export interface ApiKeysConfig {
   openrouterKey: string;
   openrouterModel: string;
   openrouterEnabled: boolean;
+  customApiKeys: CustomApiKeyEntry[];
   puterEnabled: boolean;
   pollinationsEnabled: boolean;
   autoFallback: boolean;
@@ -138,6 +161,7 @@ export const DEFAULT_KEYS: ApiKeysConfig = {
   openrouterKey: '',
   openrouterModel: DEFAULT_OPENROUTER_MODEL,
   openrouterEnabled: true,
+  customApiKeys: [],
   puterEnabled: true,
   pollinationsEnabled: true,
   autoFallback: true,
@@ -155,6 +179,83 @@ export const DEFAULT_KEYS: ApiKeysConfig = {
   pythonFramework: 'fastapi',
   adminEmails: 'mk9045280@gmail.com',
 };
+
+export function normalizeCustomApiKeyProviderType(raw: unknown): CustomApiKeyProviderType {
+  if (
+    raw === 'gemini' ||
+    raw === 'groq' ||
+    raw === 'cerebras' ||
+    raw === 'deepseek' ||
+    raw === 'openrouter' ||
+    raw === 'openai-compatible' ||
+    raw === 'custom-service'
+  ) {
+    return raw;
+  }
+  return 'openai-compatible';
+}
+
+export function createCustomApiKeyId(): string {
+  if (typeof globalThis !== 'undefined' && globalThis.crypto?.randomUUID) {
+    return `ck_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  }
+  return `ck_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+export function normalizeCustomApiKeyEntry(raw: unknown): CustomApiKeyEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const item = raw as Record<string, unknown>;
+  const apiKey = typeof item.apiKey === 'string' ? item.apiKey.trim() : '';
+  const name = typeof item.name === 'string' ? item.name.trim() : '';
+  const endpointUrl = typeof item.endpointUrl === 'string' ? item.endpointUrl.trim() : '';
+  const model = typeof item.model === 'string' ? item.model.trim() : '';
+  const providerType = normalizeCustomApiKeyProviderType(item.providerType);
+  if (!apiKey && !name && !endpointUrl) return null;
+  const id =
+    typeof item.id === 'string' && item.id.trim()
+      ? item.id.trim().slice(0, 80)
+      : createCustomApiKeyId();
+  return {
+    id,
+    name: name || `${providerType.toUpperCase()} Key`,
+    providerType,
+    apiKey,
+    endpointUrl,
+    model,
+    enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+    useForAiFallback:
+      providerType === 'custom-service'
+        ? false
+        : typeof item.useForAiFallback === 'boolean'
+          ? item.useForAiFallback
+          : true,
+    ...(typeof item.notes === 'string' && item.notes.trim() ? { notes: item.notes.trim() } : {}),
+    updatedAt:
+      typeof item.updatedAt === 'string' && item.updatedAt.trim()
+        ? item.updatedAt.trim()
+        : new Date().toISOString(),
+  };
+}
+
+export function normalizeCustomApiKeysList(raw: unknown): CustomApiKeyEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomApiKeyEntry[] = [];
+  const seenIds = new Set<string>();
+  const seenKeyPairs = new Set<string>();
+  for (const item of raw) {
+    const normalized = normalizeCustomApiKeyEntry(item);
+    if (!normalized) continue;
+    const dedupePair = normalized.apiKey
+      ? `${normalized.providerType}::${normalized.endpointUrl}::${normalized.apiKey}`
+      : '';
+    if (seenIds.has(normalized.id)) continue;
+    if (dedupePair && seenKeyPairs.has(dedupePair)) continue;
+    seenIds.add(normalized.id);
+    if (dedupePair) seenKeyPairs.add(dedupePair);
+    out.push(normalized);
+  }
+  return out;
+}
 
 export function isProviderEnabledHelper(
   provider: AiProvider,
@@ -178,6 +279,21 @@ export function isProviderEnabledHelper(
   }
 }
 
+export function hasCustomAiKeyForProvider(
+  provider: AiProvider,
+  cfg: ApiKeysConfig
+): boolean {
+  if (!Array.isArray(cfg.customApiKeys) || cfg.customApiKeys.length === 0) return false;
+  return cfg.customApiKeys.some(
+    (entry) =>
+      entry.enabled &&
+      entry.useForAiFallback &&
+      (entry.providerType === provider ||
+        (provider === 'openrouter' && entry.providerType === 'openai-compatible')) &&
+      isUsableApiKeyString(entry.apiKey)
+  );
+}
+
 export function isProviderConfiguredHelper(
   provider: AiProvider,
   cfg: ApiKeysConfig,
@@ -192,16 +308,34 @@ export function isProviderConfiguredHelper(
 
   switch (provider) {
     case 'gemini':
-      return Boolean(isUsableApiKeyString(cfg.geminiKey) || opts.serverEnvProviders.gemini);
+      return Boolean(
+        isUsableApiKeyString(cfg.geminiKey) ||
+          hasCustomAiKeyForProvider('gemini', cfg) ||
+          opts.serverEnvProviders.gemini
+      );
     case 'groq':
-      return Boolean(isUsableApiKeyString(cfg.groqKey) || opts.serverEnvProviders.groq);
+      return Boolean(
+        isUsableApiKeyString(cfg.groqKey) ||
+          hasCustomAiKeyForProvider('groq', cfg) ||
+          opts.serverEnvProviders.groq
+      );
     case 'cerebras':
-      return Boolean(isUsableApiKeyString(cfg.cerebrasKey) || opts.serverEnvProviders.cerebras);
+      return Boolean(
+        isUsableApiKeyString(cfg.cerebrasKey) ||
+          hasCustomAiKeyForProvider('cerebras', cfg) ||
+          opts.serverEnvProviders.cerebras
+      );
     case 'deepseek':
-      return Boolean(isUsableApiKeyString(cfg.deepseekKey) || opts.serverEnvProviders.deepseek);
+      return Boolean(
+        isUsableApiKeyString(cfg.deepseekKey) ||
+          hasCustomAiKeyForProvider('deepseek', cfg) ||
+          opts.serverEnvProviders.deepseek
+      );
     case 'openrouter':
       return Boolean(
-        isUsableApiKeyString(cfg.openrouterKey) || opts.serverEnvProviders.openrouter
+        isUsableApiKeyString(cfg.openrouterKey) ||
+          hasCustomAiKeyForProvider('openrouter', cfg) ||
+          opts.serverEnvProviders.openrouter
       );
     case 'puter':
     case 'pollinations':
@@ -468,6 +602,7 @@ export function parseKeysPayload(parsed: any): ApiKeysConfig {
         : DEFAULT_OPENROUTER_MODEL,
     openrouterEnabled:
       typeof parsed.openrouterEnabled === 'boolean' ? parsed.openrouterEnabled : true,
+    customApiKeys: normalizeCustomApiKeysList(parsed.customApiKeys),
     puterEnabled: typeof parsed.puterEnabled === 'boolean' ? parsed.puterEnabled : true,
     pollinationsEnabled:
       typeof parsed.pollinationsEnabled === 'boolean' ? parsed.pollinationsEnabled : true,
@@ -502,7 +637,9 @@ export function hasAnySecretTokens(cfg: ApiKeysConfig): boolean {
       cfg.openrouterKey.trim() ||
       cfg.githubToken.trim() ||
       cfg.netlifyToken.trim() ||
-      cfg.vercelToken.trim()
+      cfg.vercelToken.trim() ||
+      (Array.isArray(cfg.customApiKeys) &&
+        cfg.customApiKeys.some((entry) => Boolean(entry.apiKey.trim())))
   );
 }
 
@@ -510,6 +647,169 @@ export function hasAdminDeploymentTokens(cfg: ApiKeysConfig): boolean {
   return Boolean(
     cfg.githubToken.trim() || cfg.netlifyToken.trim() || cfg.vercelToken.trim()
   );
+}
+
+export function countAllSavedApiKeys(cfg: ApiKeysConfig, includeAdminTokens = true): number {
+  let count = 0;
+  if (cfg.geminiKey.trim()) count++;
+  if (cfg.groqKey.trim()) count++;
+  if (cfg.cerebrasKey.trim()) count++;
+  if (cfg.deepseekKey.trim()) count++;
+  if (cfg.openrouterKey.trim()) count++;
+  if (Array.isArray(cfg.customApiKeys)) {
+    count += cfg.customApiKeys.filter((e) => Boolean(e.apiKey.trim())).length;
+  }
+  if (includeAdminTokens) {
+    if (cfg.githubToken.trim()) count++;
+    if (cfg.netlifyToken.trim()) count++;
+    if (cfg.vercelToken.trim()) count++;
+  }
+  if (cfg.firebaseConfig?.apiKey?.trim() && cfg.firebaseConfig?.projectId?.trim()) count++;
+  if (cfg.supabaseConfig?.url?.trim() && cfg.supabaseConfig?.anonKey?.trim()) count++;
+  return count;
+}
+
+export function mergeCustomApiKeysUnion(
+  baseList: CustomApiKeyEntry[] | undefined,
+  incomingList: CustomApiKeyEntry[] | undefined,
+  preferIncoming = false
+): CustomApiKeyEntry[] {
+  const byId = new Map<string, CustomApiKeyEntry>();
+  const seed = (list: CustomApiKeyEntry[] | undefined, isIncoming: boolean) => {
+    if (!Array.isArray(list)) return;
+    for (const rawItem of list) {
+      const item = normalizeCustomApiKeyEntry(rawItem);
+      if (!item) continue;
+      const existing = byId.get(item.id);
+      if (!existing) {
+        byId.set(item.id, item);
+        continue;
+      }
+      if (isIncoming && (preferIncoming || (!existing.apiKey && item.apiKey))) {
+        byId.set(item.id, {
+          ...existing,
+          ...item,
+          apiKey: item.apiKey || existing.apiKey,
+        });
+      }
+    }
+  };
+  seed(baseList, false);
+  seed(incomingList, true);
+  return normalizeCustomApiKeysList(Array.from(byId.values()));
+}
+
+export function mergeApiKeysNonDestructive(
+  existing: ApiKeysConfig,
+  incoming: Partial<ApiKeysConfig> | null | undefined,
+  opts?: { preferIncomingSecrets?: boolean }
+): ApiKeysConfig {
+  if (!incoming || typeof incoming !== 'object') return existing;
+  const preferIncoming = opts?.preferIncomingSecrets === true;
+  const pickSecret = (cur: string, inc: unknown): string => {
+    const cleanCur = typeof cur === 'string' ? cur.trim() : '';
+    const cleanInc = typeof inc === 'string' ? inc.trim() : '';
+    if (cleanInc && (preferIncoming || !cleanCur)) return cleanInc;
+    return cleanCur || cleanInc;
+  };
+  const pickStr = (cur: string, inc: unknown): string => {
+    const cleanCur = typeof cur === 'string' ? cur.trim() : '';
+    const cleanInc = typeof inc === 'string' ? inc.trim() : '';
+    if (cleanInc && (preferIncoming || !cleanCur)) return cleanInc;
+    return cleanCur || cleanInc;
+  };
+
+  const mergedFb: FirebaseWebConfig =
+    incoming.firebaseConfig &&
+    incoming.firebaseConfig.apiKey?.trim() &&
+    incoming.firebaseConfig.projectId?.trim() &&
+    (preferIncoming || !existing.firebaseConfig.apiKey.trim())
+      ? { ...existing.firebaseConfig, ...incoming.firebaseConfig }
+      : existing.firebaseConfig;
+
+  const mergedSb: SupabaseConfig = {
+    url: pickSecret(existing.supabaseConfig.url, incoming.supabaseConfig?.url),
+    anonKey: pickSecret(existing.supabaseConfig.anonKey, incoming.supabaseConfig?.anonKey),
+  };
+
+  return {
+    ...existing,
+    aiProvider:
+      preferIncoming && incoming.aiProvider
+        ? normalizeProviderSelection(incoming.aiProvider, existing.aiProvider)
+        : existing.aiProvider,
+    fallbackProvider:
+      preferIncoming && incoming.fallbackProvider
+        ? incoming.fallbackProvider === 'auto'
+          ? 'auto'
+          : normalizeProviderSelection(incoming.fallbackProvider, 'gemini')
+        : existing.fallbackProvider,
+    autoFallback:
+      preferIncoming && typeof incoming.autoFallback === 'boolean'
+        ? incoming.autoFallback
+        : existing.autoFallback,
+    geminiKey: pickSecret(existing.geminiKey, incoming.geminiKey),
+    geminiModel: pickStr(existing.geminiModel, incoming.geminiModel) || DEFAULT_GEMINI_MODEL,
+    geminiEnabled:
+      preferIncoming && typeof incoming.geminiEnabled === 'boolean'
+        ? incoming.geminiEnabled
+        : existing.geminiEnabled,
+    groqKey: pickSecret(existing.groqKey, incoming.groqKey),
+    groqModel: pickStr(existing.groqModel, incoming.groqModel) || DEFAULT_GROQ_MODEL,
+    groqEnabled:
+      preferIncoming && typeof incoming.groqEnabled === 'boolean'
+        ? incoming.groqEnabled
+        : existing.groqEnabled,
+    cerebrasKey: pickSecret(existing.cerebrasKey, incoming.cerebrasKey),
+    cerebrasModel: pickStr(existing.cerebrasModel, incoming.cerebrasModel) || DEFAULT_CEREBRAS_MODEL,
+    cerebrasEnabled:
+      preferIncoming && typeof incoming.cerebrasEnabled === 'boolean'
+        ? incoming.cerebrasEnabled
+        : existing.cerebrasEnabled,
+    deepseekKey: pickSecret(existing.deepseekKey, incoming.deepseekKey),
+    deepseekModel: pickStr(existing.deepseekModel, incoming.deepseekModel) || DEFAULT_DEEPSEEK_MODEL,
+    deepseekEnabled:
+      preferIncoming && typeof incoming.deepseekEnabled === 'boolean'
+        ? incoming.deepseekEnabled
+        : existing.deepseekEnabled,
+    openrouterKey: pickSecret(existing.openrouterKey, incoming.openrouterKey),
+    openrouterModel:
+      pickStr(existing.openrouterModel, incoming.openrouterModel) || DEFAULT_OPENROUTER_MODEL,
+    openrouterEnabled:
+      preferIncoming && typeof incoming.openrouterEnabled === 'boolean'
+        ? incoming.openrouterEnabled
+        : existing.openrouterEnabled,
+    customApiKeys: mergeCustomApiKeysUnion(
+      existing.customApiKeys,
+      incoming.customApiKeys,
+      preferIncoming
+    ),
+    puterEnabled:
+      preferIncoming && typeof incoming.puterEnabled === 'boolean'
+        ? incoming.puterEnabled
+        : existing.puterEnabled,
+    pollinationsEnabled:
+      preferIncoming && typeof incoming.pollinationsEnabled === 'boolean'
+        ? incoming.pollinationsEnabled
+        : existing.pollinationsEnabled,
+    firebaseConfig: mergedFb,
+    supabaseConfig: mergedSb,
+    githubToken: pickSecret(existing.githubToken, incoming.githubToken),
+    githubRepo: pickStr(existing.githubRepo, incoming.githubRepo),
+    netlifyToken: pickSecret(existing.netlifyToken, incoming.netlifyToken),
+    vercelToken: pickSecret(existing.vercelToken, incoming.vercelToken),
+    deployProvider:
+      preferIncoming && (incoming.deployProvider === 'vercel' || incoming.deployProvider === 'netlify')
+        ? incoming.deployProvider
+        : existing.deployProvider,
+    localApiUrl: pickStr(existing.localApiUrl, incoming.localApiUrl) || DEFAULT_KEYS.localApiUrl,
+    pythonApiUrl: pickStr(existing.pythonApiUrl, incoming.pythonApiUrl),
+    pythonFramework:
+      preferIncoming && (incoming.pythonFramework === 'flask' || incoming.pythonFramework === 'fastapi')
+        ? incoming.pythonFramework
+        : existing.pythonFramework,
+    adminEmails: pickStr(existing.adminEmails, incoming.adminEmails) || DEFAULT_KEYS.adminEmails,
+  };
 }
 
 export function stripSecretsFromKeysConfig(
@@ -524,6 +824,7 @@ export function stripSecretsFromKeysConfig(
     cerebrasKey: preserveUserAiKeys ? cfg.cerebrasKey : '',
     deepseekKey: preserveUserAiKeys ? cfg.deepseekKey : '',
     openrouterKey: preserveUserAiKeys ? cfg.openrouterKey : '',
+    customApiKeys: preserveUserAiKeys ? normalizeCustomApiKeysList(cfg.customApiKeys) : [],
     githubToken: '',
     netlifyToken: '',
     vercelToken: '',
@@ -576,6 +877,7 @@ export interface UserCloudAiProviderStorage {
   openrouterKey: string;
   openrouterModel: string;
   openrouterEnabled: boolean;
+  customApiKeys: CustomApiKeyEntry[];
   puterEnabled: boolean;
   pollinationsEnabled: boolean;
 }
@@ -602,6 +904,7 @@ export function extractUserCloudAiProviderStorage(
     openrouterKey: cfg.openrouterKey,
     openrouterModel: cfg.openrouterModel,
     openrouterEnabled: cfg.openrouterEnabled,
+    customApiKeys: normalizeCustomApiKeysList(cfg.customApiKeys),
     puterEnabled: cfg.puterEnabled,
     pollinationsEnabled: cfg.pollinationsEnabled,
   };
@@ -622,10 +925,47 @@ export function readUserCloudAiProvidersFromStorage(): Partial<ApiKeysConfig> {
 export function writeUserCloudAiProvidersToStorage(
   cfg: ApiKeysConfig
 ): LocalStorageWriteResult {
+  const existing = readUserCloudAiProvidersFromStorage();
+  const safeMerged = mergeApiKeysNonDestructive(
+    { ...DEFAULT_KEYS, ...existing },
+    extractUserCloudAiProviderStorage(cfg),
+    { preferIncomingSecrets: true }
+  );
+  // Note: when caller explicitly passes cfg, respect exact customApiKeys & keys edited by caller,
+  // while NEVER dropping keys if cfg was stripped unintentionally
+  const payloadToWrite = hasAnySecretTokens(cfg)
+    ? extractUserCloudAiProviderStorage(cfg)
+    : extractUserCloudAiProviderStorage(safeMerged);
   return writeLocalStorageSafe(
     USER_AI_PROVIDERS_STORAGE_KEY,
-    JSON.stringify(extractUserCloudAiProviderStorage(cfg))
+    JSON.stringify(payloadToWrite)
   );
+}
+
+export function buildSerializableKeysBackupJson(cfg: ApiKeysConfig): string {
+  return JSON.stringify(
+    {
+      format: 'nexora-api-keys-backup-v1',
+      exportedAt: new Date().toISOString(),
+      keys: cfg,
+    },
+    null,
+    2
+  );
+}
+
+export function parseKeysBackupImportJson(rawText: string): ApiKeysConfig | null {
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const target =
+      parsed.format === 'nexora-api-keys-backup-v1' && parsed.keys && typeof parsed.keys === 'object'
+        ? parsed.keys
+        : parsed;
+    return parseKeysPayload(target);
+  } catch {
+    return null;
+  }
 }
 
 export function readUserPrefsFromStorage(): Partial<ApiKeysConfig> {

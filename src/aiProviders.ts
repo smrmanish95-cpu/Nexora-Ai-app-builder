@@ -780,7 +780,7 @@ export async function executePuterChatCompletion(params: {
   }
 }
 
-function buildGenerationPrompts(params: {
+export function buildGenerationPrompts(params: {
   instruction: string;
   mode: 'create' | 'refine';
   platform: PlatformTarget;

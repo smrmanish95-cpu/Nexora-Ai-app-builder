@@ -150,9 +150,18 @@ export const DIRTY_DOZEN_CASES: AdversarialCase[] = [
     expected: 'PERMISSION_DENIED',
     enforcedByRule: 'nexora_analytics get restricted to isAdmin() and non-admin updates strictly require +1 monotonic single-counter increment',
   },
+  {
+    id: 13,
+    name: 'Cross-user or admin read on private API key vault',
+    path: 'users/user_2/vault/api_keys',
+    operation: 'get',
+    actor: { uid: 'admin_1', email: 'mk9045280@gmail.com', emailVerified: true },
+    expected: 'PERMISSION_DENIED',
+    enforcedByRule: 'users/{userId}/vault/{vaultId} get/create/update/delete strictly requires isOwner(userId) && vaultId == api_keys with no admin override',
+  },
 ];
 
-assert.equal(DIRTY_DOZEN_CASES.length, 12);
+assert.equal(DIRTY_DOZEN_CASES.length, 13);
 for (const tc of DIRTY_DOZEN_CASES) {
   assert.equal(tc.expected, 'PERMISSION_DENIED');
   assert.ok(tc.enforcedByRule.length > 10);

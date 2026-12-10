@@ -21,6 +21,9 @@
 8. **Error Logs (`/nexora_error_logs/{logId}`)**:
    - Read and delete restricted strictly to `isAdmin()`.
    - Signed-in non-blocked users can `create` bounded error logs (`userId == request.auth.uid`, `createdAt == request.time`) and cannot overwrite or delete existing logs.
+9. **Private Encrypted User API Key Vault (`/users/{userId}/vault/{vaultId}`)**:
+   - Strictly restricted to `vaultId == 'api_keys'` and `isOwner(userId)` (`allow list: if false;`, and NO admin override on another user's private vault).
+   - Must store only the client-side encrypted AES-GCM envelope (`encrypted == true`, `version == 3`, `mode == 'firebase-uid-aes-gcm'`, `kdf == 'PBKDF2-SHA256'`, `uid == userId`, bounded lengths, `updatedAt == request.time`, immutable `uid` & `createdAt`).
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (Expected: `PERMISSION_DENIED`)
 
@@ -36,3 +39,4 @@
 10. **Error Log Impersonation / Tampering**: User A creates `/nexora_error_logs/log1` with `userId: userB`, or tries to `update`/`delete` an existing error log.
 11. **Unauthorized Master Quota / Admin Allowlist Override**: Non-admin user attempts `setDoc` on `/nexora_config/master` or `/nexora_config/admin_allowlist`.
 12. **Analytics Counter Tampering / Arbitrary Overwrite**: Non-admin user attempts to `get` `/nexora_analytics/platform` or overwrite `{ totalProjects: 0, aiGenerations: 999999 }`.
+13. **Cross-User / Unencrypted Private Vault Access**: Another user or admin tries to `get`/`list` `/users/{userB}/vault/api_keys`, or owner tries to write raw plaintext API keys or invalid `vaultId` (`/users/{uid}/vault/plaintext`) bypassing `isValidUserApiKeyVault`.

@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { GoogleAuth } from '@codetrix-studio/capacitor-google-auth';
 import {
   deleteApp,
   type FirebaseApp,
@@ -6,12 +8,17 @@ import {
 } from 'firebase/app';
 import {
   type Auth,
+  browserLocalPersistence,
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
+  setPersistence,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -37,6 +44,7 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import firebaseAppletConfig from '../firebase-applet-config.json';
+import { type CloudUserKeyVaultEnvelope } from './keyCrypto';
 import { PlatformTarget, ProjectFiles } from './templates';
 
 export interface FirebaseWebConfig {
@@ -104,6 +112,45 @@ const provisionedConfigReady = Boolean(
     (PROVISIONED_FIREBASE_CONFIG.appId || PROVISIONED_FIREBASE_CONFIG.authDomain)
 );
 
+let initializedNativeGoogleClientId = '';
+
+export function isCapacitorNativeApp(): boolean {
+  try {
+    return typeof Capacitor !== 'undefined' && Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveGoogleWebClientId(): string {
+  try {
+    if (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GOOGLE_WEB_CLIENT_ID) {
+      const envClientId = String(import.meta.env.VITE_GOOGLE_WEB_CLIENT_ID).trim();
+      if (envClientId) return envClientId;
+    }
+  } catch {
+    // ignore missing env in non-Vite contexts
+  }
+  const bundledClientId = String(
+    (firebaseAppletConfig as { oAuthClientId?: unknown }).oAuthClientId || ''
+  ).trim();
+  return bundledClientId;
+}
+
+function getOrInitializeFirebaseAuth(firebaseApp: FirebaseApp): Auth {
+  try {
+    return initializeAuth(firebaseApp, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+    });
+  } catch {
+    const existingAuth = getAuth(firebaseApp);
+    void setPersistence(existingAuth, browserLocalPersistence).catch(() =>
+      setPersistence(existingAuth, indexedDBLocalPersistence).catch(() => undefined)
+    );
+    return existingAuth;
+  }
+}
+
 export const app: FirebaseApp | null = provisionedConfigReady
   ? getApps().find((a) => a.name === '[DEFAULT]') ?? initializeApp(PROVISIONED_FIREBASE_CONFIG)
   : null;
@@ -114,7 +161,7 @@ export const db: Firestore | null = app
     : getFirestore(app)
   : null;
 
-export const auth: Auth | null = app ? getAuth(app) : null;
+export const auth: Auth | null = app ? getOrInitializeFirebaseAuth(app) : null;
 
 async function testConnection() {
   if (!db) return;
@@ -238,7 +285,7 @@ export function connectFirebaseProject(
     }
 
     const customApp = initializeApp(cleanConfig, APP_NAME);
-    const customAuth = getAuth(customApp);
+    const customAuth = getOrInitializeFirebaseAuth(customApp);
     const customDb = resolvedDatabaseId
       ? getFirestore(customApp, resolvedDatabaseId)
       : getFirestore(customApp);
@@ -363,15 +410,123 @@ export async function sendPasswordReset(
   await sendPasswordResetEmail(bundle.auth, cleanEmail);
 }
 
-export async function signInWithGooglePopup(
-  bundle: FirebaseSdkBundle
+export function formatFirebaseAuthError(err: unknown): string {
+  const rawCode =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+        ? String((err as { message?: unknown }).message || '')
+        : typeof err === 'string'
+          ? err
+          : '';
+  const lower = `${rawCode} ${rawMessage}`.toLowerCase();
+
+  if (lower.includes('auth/invalid-credential') || lower.includes('auth/wrong-password')) {
+    return 'Incorrect email or password. कृपया सही ईमेल और पासवर्ड डालें।';
+  }
+  if (lower.includes('auth/user-not-found')) {
+    return 'No account found with this email. कृपया पहले Create Account करें या सही ईमेल डालें।';
+  }
+  if (lower.includes('auth/email-already-in-use')) {
+    return 'This email is already registered. कृपया Login टैब से साइन इन करें।';
+  }
+  if (lower.includes('auth/weak-password')) {
+    return 'Password must be at least 6 characters long.';
+  }
+  if (lower.includes('auth/invalid-email')) {
+    return 'Please enter a valid email address.';
+  }
+  if (lower.includes('auth/too-many-requests')) {
+    return 'Too many failed attempts. Please wait a minute or reset your password.';
+  }
+  if (lower.includes('auth/network-request-failed') || lower.includes('failed to fetch') || lower.includes('network')) {
+    return 'Network error: Unable to reach authentication servers. Check your internet connection and try again.';
+  }
+  if (lower.includes('auth/popup-blocked')) {
+    return 'Google Sign-In popup was blocked by your browser. Allow popups for this site or use Email/Password or Guest login.';
+  }
+  if (
+    lower.includes('auth/popup-closed-by-user') ||
+    lower.includes('auth/cancelled-popup-request') ||
+    lower.includes('12501') ||
+    lower.includes('canceled') ||
+    lower.includes('cancelled')
+  ) {
+    return 'Google Sign-In was cancelled before completion. Please try again.';
+  }
+  if (lower.includes('auth/unauthorized-domain')) {
+    return 'This domain is not authorized in Firebase Console -> Authentication -> Settings -> Authorized domains.';
+  }
+  if (lower.includes('missing initial state') || lower.includes('missing-initial-state')) {
+    return 'Browser sessionStorage state was cleared during OAuth redirect. Use popup login or native Android Google Sign-In.';
+  }
+  if (lower.includes('developer_error') || /\bcode[: ]*10\b/.test(lower)) {
+    return 'Android Google Sign-In configuration mismatch (error 10). Add your APK SHA-1 fingerprint in Firebase Console and set VITE_GOOGLE_WEB_CLIENT_ID.';
+  }
+
+  return rawMessage || 'Authentication failed. Please try again.';
+}
+
+export async function signInWithGoogleNativeOrWeb(
+  bundle: FirebaseSdkBundle,
+  options?: { webClientId?: string }
 ): Promise<FirebaseAuthUser> {
+  if (isCapacitorNativeApp()) {
+    const webClientId = options?.webClientId?.trim() || resolveGoogleWebClientId();
+    if (!webClientId) {
+      throw new Error(
+        'Native Android Google Sign-In requires VITE_GOOGLE_WEB_CLIENT_ID (your Firebase OAuth 2.0 Web Client ID) in .env and capacitor.config.json.'
+      );
+    }
+
+    if (initializedNativeGoogleClientId !== webClientId) {
+      await GoogleAuth.initialize({
+        clientId: webClientId,
+        scopes: ['profile', 'email'],
+        grantOfflineAccess: true,
+      });
+      initializedNativeGoogleClientId = webClientId;
+    }
+
+    const googleUser = await GoogleAuth.signIn();
+    const idToken = googleUser?.authentication?.idToken?.trim();
+    if (!idToken) {
+      throw new Error(
+        'Native Google Sign-In did not return an ID token. Verify serverClientId (Web Client ID) and your Android SHA-1 fingerprint in Firebase.'
+      );
+    }
+
+    const credential = GoogleAuthProvider.credential(idToken);
+    const firebaseCred = await signInWithCredential(bundle.auth, credential);
+    return mapFirebaseAuthUser(firebaseCred.user);
+  }
+
+  // Web environment: use persistent local storage + popup flow (avoids broken sessionStorage redirect state)
+  await setPersistence(bundle.auth, browserLocalPersistence).catch(() =>
+    setPersistence(bundle.auth, indexedDBLocalPersistence).catch(() => undefined)
+  );
   const provider = new GoogleAuthProvider();
+  provider.addScope('email');
+  provider.addScope('profile');
+  provider.setCustomParameters({ prompt: 'select_account' });
   const cred = await signInWithPopup(bundle.auth, provider);
   return mapFirebaseAuthUser(cred.user);
 }
 
+export async function signInWithGooglePopup(
+  bundle: FirebaseSdkBundle
+): Promise<FirebaseAuthUser> {
+  return signInWithGoogleNativeOrWeb(bundle);
+}
+
 export async function signOutFirebase(bundle: FirebaseSdkBundle): Promise<void> {
+  if (isCapacitorNativeApp()) {
+    await GoogleAuth.signOut().catch(() => undefined);
+  }
   await signOut(bundle.auth);
 }
 
@@ -566,6 +721,102 @@ export async function deleteCloudProjectInFirestore(
   try {
     const docRef = doc(bundle.db, 'users', uid, 'projects', projectId);
     await deleteDoc(docRef);
+  } catch (err) {
+    return handleFirestoreError(bundle, err, OperationType.DELETE, path);
+  }
+}
+
+export interface FirestoreUserApiVaultRecord extends CloudUserKeyVaultEnvelope {
+  uid: string;
+}
+
+export async function fetchUserApiVaultFromFirestore(
+  bundle: FirebaseSdkBundle,
+  uid: string
+): Promise<CloudUserKeyVaultEnvelope | null> {
+  const cleanUid = uid.trim();
+  if (!cleanUid) return null;
+  const path = `users/${cleanUid}/vault/api_keys`;
+  try {
+    const ref = doc(bundle.db, 'users', cleanUid, 'vault', 'api_keys');
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const d = snap.data() ?? {};
+    if (
+      d.encrypted !== true ||
+      Number(d.version) !== 3 ||
+      d.mode !== 'firebase-uid-aes-gcm' ||
+      typeof d.saltB64 !== 'string' ||
+      typeof d.ivB64 !== 'string' ||
+      typeof d.ciphertextB64 !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      version: 3,
+      encrypted: true,
+      mode: 'firebase-uid-aes-gcm',
+      kdf: 'PBKDF2-SHA256',
+      iterations: Number(d.iterations) || 120000,
+      saltB64: d.saltB64,
+      ivB64: d.ivB64,
+      ciphertextB64: d.ciphertextB64,
+      keyCount: Math.max(0, Math.round(Number(d.keyCount ?? 0))),
+      updatedAtMs: Number(d.updatedAtMs ?? timestampToMs(d.updatedAt)),
+    };
+  } catch (err) {
+    return handleFirestoreError(bundle, err, OperationType.GET, path);
+  }
+}
+
+export async function saveUserApiVaultToFirestore(
+  bundle: FirebaseSdkBundle,
+  uid: string,
+  envelope: CloudUserKeyVaultEnvelope
+): Promise<void> {
+  const cleanUid = uid.trim();
+  if (!cleanUid) return;
+  const path = `users/${cleanUid}/vault/api_keys`;
+  try {
+    const ref = doc(bundle.db, 'users', cleanUid, 'vault', 'api_keys');
+    const existingSnap = await getDoc(ref);
+    const basePayload = {
+      uid: cleanUid,
+      version: 3,
+      encrypted: true,
+      mode: 'firebase-uid-aes-gcm',
+      kdf: 'PBKDF2-SHA256',
+      iterations: Math.min(500000, Math.max(50000, Math.round(envelope.iterations))),
+      saltB64: envelope.saltB64.slice(0, 128),
+      ivB64: envelope.ivB64.slice(0, 64),
+      ciphertextB64: envelope.ciphertextB64.slice(0, 120000),
+      keyCount: Math.min(500, Math.max(0, Math.round(envelope.keyCount))),
+      updatedAtMs: Number(envelope.updatedAtMs) || Date.now(),
+      updatedAt: serverTimestamp(),
+    };
+    if (!existingSnap.exists()) {
+      await setDoc(ref, {
+        ...basePayload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, basePayload, { merge: true });
+    }
+  } catch (err) {
+    return handleFirestoreError(bundle, err, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteUserApiVaultFromFirestore(
+  bundle: FirebaseSdkBundle,
+  uid: string
+): Promise<void> {
+  const cleanUid = uid.trim();
+  if (!cleanUid) return;
+  const path = `users/${cleanUid}/vault/api_keys`;
+  try {
+    const ref = doc(bundle.db, 'users', cleanUid, 'vault', 'api_keys');
+    await deleteDoc(ref);
   } catch (err) {
     return handleFirestoreError(bundle, err, OperationType.DELETE, path);
   }
@@ -1299,6 +1550,13 @@ service cloud.firestore {
       allow list: if isOwner(userId) || isAdmin();
       allow create, update: if isSignedIn() && isValidId(userId) && isValidId(projectId) && ((isOwner(userId) && isOwnerNotBlocked(userId)) || isAdmin()) && incoming().uid == userId;
       allow delete: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+    }
+
+    match /users/{userId}/vault/{vaultId} {
+      allow get: if isValidId(userId) && vaultId == 'api_keys' && isOwner(userId);
+      allow list: if false;
+      allow create, update: if isSignedIn() && isValidId(userId) && vaultId == 'api_keys' && isOwner(userId) && isOwnerNotBlocked(userId) && incoming().uid == userId && incoming().encrypted == true;
+      allow delete: if isValidId(userId) && vaultId == 'api_keys' && isOwner(userId);
     }
 
     match /{path=**}/projects/{projectId} {

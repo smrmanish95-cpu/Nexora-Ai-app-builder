@@ -69,27 +69,27 @@ const VALID_AI_PROVIDERS = new Set<AiProvider>([
   'pollinations',
 ]);
 
-const serverProviderCooldowns = new Map<AiProvider, { untilMs: number; reason: string }>();
+const serverProviderCooldowns = new Map<string, { untilMs: number; reason: string }>();
 
-function getActiveServerProviderCooldown(provider: AiProvider): string | null {
-  const entry = serverProviderCooldowns.get(provider);
+function getActiveServerProviderCooldown(cooldownKey: string): string | null {
+  const entry = serverProviderCooldowns.get(cooldownKey);
   if (!entry) return null;
   if (entry.untilMs <= Date.now()) {
-    serverProviderCooldowns.delete(provider);
+    serverProviderCooldowns.delete(cooldownKey);
     return null;
   }
   return entry.reason;
 }
 
-function markServerProviderQuotaCooldown(provider: AiProvider, reason: string): void {
-  serverProviderCooldowns.set(provider, {
+function markServerProviderQuotaCooldown(cooldownKey: string, reason: string): void {
+  serverProviderCooldowns.set(cooldownKey, {
     untilMs: Date.now() + PROVIDER_QUOTA_COOLDOWN_MS,
     reason: reason.slice(0, 180),
   });
 }
 
-function clearServerProviderCooldown(provider: AiProvider): void {
-  serverProviderCooldowns.delete(provider);
+function clearServerProviderCooldown(cooldownKey: string): void {
+  serverProviderCooldowns.delete(cooldownKey);
 }
 
 function getServerEnvProviderKey(provider: AiProvider): string {
@@ -2573,11 +2573,135 @@ async function startServer() {
   app.get('/api/ai/usage', handleAiUsageRequest);
   app.post('/api/ai/usage', handleAiUsageRequest);
 
+  type CandidateProvider = AiProvider | 'openai-compatible';
+
+  interface SanitizedCustomServerKey {
+    id: string;
+    name: string;
+    provider: KeyBasedServerAiProvider | 'openai-compatible';
+    apiKey: string;
+    endpointUrl: string;
+    model: string;
+  }
+
+  function sanitizeCustomOpenAiEndpoint(rawUrl: unknown): string | null {
+    if (typeof rawUrl !== 'string') return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.length > 400) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:') return null;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        !host ||
+        host === 'localhost' ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        /^127\./.test(host) ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^169\.254\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return null;
+      }
+      return parsed.toString().replace(/\/+$/, '');
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveOpenAiChatCompletionsUrl(baseOrFullUrl: string): string {
+    const clean = baseOrFullUrl.replace(/\/+$/, '');
+    if (/\/(chat\/completions|completions)$/i.test(clean)) {
+      return clean;
+    }
+    return `${clean}/chat/completions`;
+  }
+
+  function resolveOpenAiModelsUrl(baseOrFullUrl: string): string {
+    const clean = baseOrFullUrl.replace(/\/+$/, '');
+    if (/\/chat\/completions$/i.test(clean)) {
+      return clean.replace(/\/chat\/completions$/i, '/models');
+    }
+    if (/\/models$/i.test(clean)) {
+      return clean;
+    }
+    return `${clean}/models`;
+  }
+
+  function parseSanitizedCustomAiKeys(raw: unknown): SanitizedCustomServerKey[] {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: SanitizedCustomServerKey[] = [];
+    for (let i = 0; i < raw.length && out.length < 100; i += 1) {
+      const item = raw[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.enabled === false || rec.useForAiFallback === false) continue;
+      const apiKey = typeof rec.apiKey === 'string' ? rec.apiKey.trim() : '';
+      if (!isUsableApiKeyString(apiKey)) continue;
+      const provRaw = typeof rec.provider === 'string' ? rec.provider.trim() : '';
+      const provider: SanitizedCustomServerKey['provider'] | null =
+        provRaw === 'gemini' ||
+        provRaw === 'groq' ||
+        provRaw === 'cerebras' ||
+        provRaw === 'deepseek' ||
+        provRaw === 'openrouter' ||
+        provRaw === 'openai-compatible'
+          ? provRaw
+          : null;
+      if (!provider) continue;
+      let endpointUrl = '';
+      if (provider === 'openai-compatible') {
+        const cleanUrl = sanitizeCustomOpenAiEndpoint(rec.endpointUrl);
+        if (!cleanUrl) continue;
+        endpointUrl = cleanUrl;
+      }
+      const model =
+        typeof rec.model === 'string' && rec.model.trim()
+          ? rec.model.trim().slice(0, 160)
+          : provider === 'gemini'
+            ? ENV_GEMINI_MODEL
+            : provider === 'groq'
+              ? ENV_GROQ_MODEL
+              : provider === 'cerebras'
+                ? ENV_CEREBRAS_MODEL
+                : provider === 'deepseek'
+                  ? ENV_DEEPSEEK_MODEL
+                  : provider === 'openrouter'
+                    ? ENV_OPENROUTER_MODEL
+                    : '';
+      if (provider === 'openai-compatible' && !model) continue;
+      const dedupeKey = `${provider}::${endpointUrl}::${apiKey}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push({
+        id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim().slice(0, 64) : `ck_${i}`,
+        name:
+          typeof rec.name === 'string' && rec.name.trim()
+            ? rec.name.trim().slice(0, 80)
+            : provider,
+        provider,
+        apiKey,
+        endpointUrl,
+        model,
+      });
+    }
+    return out;
+  }
+
   interface CandidateTarget {
-    provider: AiProvider;
+    provider: CandidateProvider;
+    wireProvider: AiProvider;
     model: string;
     apiKey: string;
-    source: 'env' | 'client-override' | 'shared-fallback' | 'zero-key-online';
+    endpointUrl?: string;
+    label?: string;
+    cooldownKey: string;
+    source: 'env' | 'client-override' | 'shared-fallback' | 'zero-key-online' | 'custom-key';
   }
 
   const resolveServerAiCandidates = (opts: {
@@ -2586,6 +2710,7 @@ async function startServer() {
     caller: ResolvedCallerContext;
     apiKey?: unknown;
     providerKeys?: unknown;
+    customApiKeys?: unknown;
     enabledProviders?: unknown;
     models?: unknown;
     autoFallback?: unknown;
@@ -2631,8 +2756,10 @@ async function startServer() {
 
       candidates.push({
         provider: masterState.provider,
+        wireProvider: masterState.provider,
         model: masterState.model,
         apiKey: masterState.apiKey.trim(),
+        cooldownKey: `shared:${masterState.provider}`,
         source: 'shared-fallback',
       });
       return {
@@ -2653,6 +2780,7 @@ async function startServer() {
       typeof opts.apiKey === 'string' && isUsableApiKeyString(opts.apiKey)
         ? opts.apiKey.trim()
         : '';
+    const customKeysList = parseSanitizedCustomAiKeys(opts.customApiKeys);
     const enabledMap =
       opts.enabledProviders &&
       typeof opts.enabledProviders === 'object' &&
@@ -2730,6 +2858,27 @@ async function startServer() {
     }> = [];
 
     for (const prov of orderedProviders) {
+      if (prov === 'pollinations' && enableFallback) {
+        // Queue custom OpenAI-compatible AI endpoints before anonymous zero-key Pollinations fallback
+        for (const ck of customKeysList) {
+          if (ck.provider !== 'openai-compatible') continue;
+          const ckCooldown = `custom:${ck.id}`;
+          configuredEntries.push({
+            target: {
+              provider: 'openai-compatible',
+              wireProvider: 'openrouter',
+              model: ck.model,
+              apiKey: ck.apiKey,
+              endpointUrl: ck.endpointUrl,
+              label: ck.name,
+              cooldownKey: ckCooldown,
+              source: 'custom-key',
+            },
+            cooldownReason: getActiveServerProviderCooldown(ckCooldown),
+          });
+        }
+      }
+
       const modelName = resolveModel(prov);
       if (!isProvEnabled(prov)) {
         skippedAttempts.push({
@@ -2741,8 +2890,10 @@ async function startServer() {
         });
         continue;
       }
+
+      const matchingCustomKeys = customKeysList.filter((ck) => ck.provider === prov);
       const { key, source } = resolveKey(prov);
-      if (!key) {
+      if (!key && matchingCustomKeys.length === 0) {
         skippedAttempts.push({
           provider: prov,
           model: modelName,
@@ -2752,15 +2903,60 @@ async function startServer() {
         });
         continue;
       }
-      configuredEntries.push({
-        target: {
-          provider: prov,
-          model: modelName,
-          apiKey: key,
-          source,
-        },
-        cooldownReason: getActiveServerProviderCooldown(prov),
-      });
+
+      const seenProvKeys = new Set<string>();
+      if (key) {
+        seenProvKeys.add(key);
+        configuredEntries.push({
+          target: {
+            provider: prov,
+            wireProvider: prov,
+            model: modelName,
+            apiKey: key,
+            cooldownKey: prov,
+            source,
+          },
+          cooldownReason: getActiveServerProviderCooldown(prov),
+        });
+      }
+
+      for (const ck of matchingCustomKeys) {
+        if (seenProvKeys.has(ck.apiKey)) continue;
+        seenProvKeys.add(ck.apiKey);
+        const ckCooldown = `custom:${ck.id}`;
+        configuredEntries.push({
+          target: {
+            provider: prov,
+            wireProvider: prov,
+            model: ck.model || modelName,
+            apiKey: ck.apiKey,
+            label: ck.name,
+            cooldownKey: ckCooldown,
+            source: 'custom-key',
+          },
+          cooldownReason: getActiveServerProviderCooldown(ckCooldown),
+        });
+      }
+    }
+
+    if (!enableFallback) {
+      for (const ck of customKeysList) {
+        if (ck.provider !== 'openai-compatible') continue;
+        const ckCooldown = `custom:${ck.id}`;
+        configuredEntries.push({
+          target: {
+            provider: 'openai-compatible',
+            wireProvider: 'openrouter',
+            model: ck.model,
+            apiKey: ck.apiKey,
+            endpointUrl: ck.endpointUrl,
+            label: ck.name,
+            cooldownKey: ckCooldown,
+            source: 'custom-key',
+          },
+          cooldownReason: getActiveServerProviderCooldown(ckCooldown),
+        });
+      }
     }
 
     const readyEntries = configuredEntries.filter((item) => !item.cooldownReason);
@@ -2768,8 +2964,10 @@ async function startServer() {
       for (const item of configuredEntries) {
         if (item.cooldownReason) {
           skippedAttempts.push({
-            provider: item.target.provider,
-            model: item.target.model,
+            provider: item.target.wireProvider,
+            model: item.target.label
+              ? `${item.target.label} (${item.target.model})`
+              : item.target.model,
             ok: false,
             outcome: 'skipped',
             reason: `Skipped temporarily (recent quota/rate-limit: ${item.cooldownReason})`,
@@ -2794,7 +2992,7 @@ async function startServer() {
         errorStatus: 503,
         errorCode: 'MISSING_API_KEY',
         errorMessage:
-          'All cloud AI providers are currently disabled or unconfigured. Enable Pollinations/Puter zero-key fallback or add a free Gemini, Groq, Cerebras, DeepSeek, or OpenRouter key in Settings.',
+          'All cloud AI providers are currently disabled or unconfigured. Enable Pollinations/Puter zero-key fallback or add a free Gemini, Groq, Cerebras, DeepSeek, OpenRouter, or custom key in Settings.',
       };
     }
 
@@ -2829,6 +3027,7 @@ async function startServer() {
       backendDatabase = 'none',
       apiKey,
       providerKeys,
+      customApiKeys,
       enabledProviders,
       models,
       autoFallback = true,
@@ -2981,7 +3180,7 @@ async function startServer() {
       return typeof currentCode === 'string' ? currentCode : '';
     })();
 
-    const buildPromptsForProvider = (targetProv: AiProvider) => {
+    const buildPromptsForProvider = (targetProv: CandidateProvider) => {
       if (selectedPreset === 'app-builder') {
         const systemInstruction = buildAppBuilderSystemPrompt(
           selectedPlatform,
@@ -3090,6 +3289,7 @@ async function startServer() {
       caller,
       apiKey,
       providerKeys,
+      customApiKeys,
       enabledProviders,
       models,
       autoFallback,
@@ -3201,8 +3401,8 @@ async function startServer() {
       writeNdjsonEvent({
         type: 'status',
         stage: 'trying_provider',
-        provider: candidate.provider,
-        model: candidate.model,
+        provider: candidate.wireProvider,
+        model: candidate.label ? `${candidate.label} (${candidate.model})` : candidate.model,
         attemptIndex: idx + 1,
         totalProviders: candidates.length,
       });
@@ -3270,6 +3470,25 @@ async function startServer() {
               parseOptions,
             }
           );
+        } else if (candidate.provider === 'openai-compatible' && candidate.endpointUrl) {
+          result = await generateWithOpenAiCompatibleEndpoint({
+            endpoint: resolveOpenAiChatCompletionsUrl(candidate.endpointUrl),
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${candidate.apiKey}`,
+            },
+            model: candidate.model,
+            provider: 'openrouter',
+            providerLabel: candidate.label || 'Custom Endpoint',
+            systemInstruction,
+            userPrompt,
+            existingIndexHtml: selectedMode === 'refine' ? existingIndexHtml : undefined,
+            options: {
+              onProgress: progressCallback,
+              abortSignal: streamAbortController.signal,
+              parseOptions,
+            },
+          });
         } else if (candidate.provider === 'pollinations') {
           result = await generateWithPollinations(
             candidate.model,
@@ -3302,7 +3521,7 @@ async function startServer() {
         });
         if (!validationCheck.valid) {
           throw new UpstreamApiError(
-            validationCheck.reason || `${candidate.provider} produced invalid or empty output.`,
+            validationCheck.reason || `${candidate.label || candidate.provider} produced invalid or empty output.`,
             502,
             result.rawResponse
           );
@@ -3314,17 +3533,22 @@ async function startServer() {
           return;
         }
 
-        clearServerProviderCooldown(candidate.provider);
+        clearServerProviderCooldown(candidate.cooldownKey);
+        const resolvedLabelModel = candidate.label
+          ? `${candidate.label} (${result.model})`
+          : result.model;
         executedAttempts.push({
-          provider: candidate.provider,
-          model: result.model,
+          provider: candidate.wireProvider,
+          model: resolvedLabelModel,
           ok: true,
           outcome: 'succeeded',
           recoveredNonStreaming: Boolean(result.recoveredNonStreaming),
           durationMs: Date.now() - attemptStart,
           reason: result.recoveredNonStreaming
             ? 'Succeeded (non-streaming recovery)'
-            : 'Succeeded',
+            : candidate.source === 'custom-key'
+              ? `Succeeded (${candidate.label || 'Custom Key'})`
+              : 'Succeeded',
         });
 
         const combinedAttempts = [...resolution.skippedAttempts, ...executedAttempts];
@@ -3334,10 +3558,10 @@ async function startServer() {
           files: result.files,
           ...(result.appName ? { appName: result.appName } : {}),
           ...(result.packageId ? { packageId: result.packageId } : {}),
-          model: result.model,
-          provider: candidate.provider,
+          model: resolvedLabelModel,
+          provider: candidate.wireProvider,
           primaryProvider: selectedProvider,
-          fallbackUsed: candidate.provider !== selectedProvider,
+          fallbackUsed: candidate.wireProvider !== selectedProvider || candidate.source === 'custom-key',
           recoveredNonStreaming: Boolean(result.recoveredNonStreaming),
           keySource: candidate.source,
           attempts: combinedAttempts,
@@ -3365,11 +3589,11 @@ async function startServer() {
           lastRawResponse = err.rawResponse;
         }
         if (classified.outcome === 'quota') {
-          markServerProviderQuotaCooldown(candidate.provider, message);
+          markServerProviderQuotaCooldown(candidate.cooldownKey, message);
         }
         executedAttempts.push({
-          provider: candidate.provider,
-          model: candidate.model,
+          provider: candidate.wireProvider,
+          model: candidate.label ? `${candidate.label} (${candidate.model})` : candidate.model,
           ok: false,
           outcome: classified.outcome,
           statusCode,
@@ -3380,9 +3604,9 @@ async function startServer() {
           const nextCand = candidates[idx + 1];
           writeNdjsonEvent({
             type: 'fallback',
-            fromProvider: candidate.provider,
-            toProvider: nextCand.provider,
-            toModel: nextCand.model,
+            fromProvider: candidate.wireProvider,
+            toProvider: nextCand.wireProvider,
+            toModel: nextCand.label ? `${nextCand.label} (${nextCand.model})` : nextCand.model,
             reason: message,
           });
         }
@@ -3453,6 +3677,7 @@ async function startServer() {
       model = '',
       apiKey,
       providerKeys,
+      customApiKeys,
       enabledProviders,
       models,
       autoFallback = true,
@@ -3545,6 +3770,7 @@ async function startServer() {
       caller,
       apiKey,
       providerKeys,
+      customApiKeys,
       enabledProviders,
       models,
       autoFallback,
@@ -3614,8 +3840,8 @@ async function startServer() {
       writeNdjsonEvent({
         type: 'status',
         stage: 'trying_provider',
-        provider: candidate.provider,
-        model: candidate.model,
+        provider: candidate.wireProvider,
+        model: candidate.label ? `${candidate.label} (${candidate.model})` : candidate.model,
         attemptIndex: idx + 1,
         totalProviders: candidates.length,
       });
@@ -3737,6 +3963,35 @@ async function startServer() {
           rawText = dsOut.rawText;
           resolvedModel = dsOut.model;
           recoveredNonStreaming = dsOut.recoveredNonStreaming;
+        } else if (candidate.provider === 'openai-compatible' && candidate.endpointUrl) {
+          const customOut = await readOpenAiCompatibleResponse(
+            resolveOpenAiChatCompletionsUrl(candidate.endpointUrl),
+            {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${candidate.apiKey}`,
+            },
+            {
+              model: candidate.model,
+              messages: [
+                { role: 'system', content: systemInstruction },
+                { role: 'user', content: userPrompt },
+              ],
+              temperature: 0.4,
+              max_tokens: 900,
+            },
+            'openrouter',
+            candidate.model,
+            {
+              onProgress: progressCallback,
+              abortSignal: streamAbortController.signal,
+              firstChunkTimeoutMs: 18000,
+              idleTimeoutMs: CLOUD_STALL_TIMEOUT_MS,
+              totalTimeoutMs: CLOUD_STALL_TIMEOUT_MS,
+            }
+          );
+          rawText = customOut.rawText;
+          resolvedModel = customOut.model;
+          recoveredNonStreaming = customOut.recoveredNonStreaming;
         } else if (candidate.provider === 'pollinations') {
           const polOut = await runPollinationsCompletion({
             requestedModel: candidate.model,
@@ -3785,17 +4040,18 @@ async function startServer() {
         const refinedPrompt = cleanRefinedPromptOutput(rawText);
         if (!refinedPrompt || refinedPrompt.length < 12) {
           throw new UpstreamApiError(
-            `${candidate.provider} returned an empty or unusable refined prompt.`,
+            `${candidate.label || candidate.provider} returned an empty or unusable refined prompt.`,
             502
           );
         }
 
         if (clientDisconnected) return;
 
-        clearServerProviderCooldown(candidate.provider);
+        clearServerProviderCooldown(candidate.cooldownKey);
+        const resolvedLabelModel = candidate.label ? `${candidate.label} (${resolvedModel})` : resolvedModel;
         executedAttempts.push({
-          provider: candidate.provider,
-          model: resolvedModel,
+          provider: candidate.wireProvider,
+          model: resolvedLabelModel,
           ok: true,
           outcome: 'succeeded',
           recoveredNonStreaming,
@@ -3809,10 +4065,12 @@ async function startServer() {
           ok: true,
           refinedPrompt,
           originalPrompt,
-          provider: candidate.provider,
+          provider: candidate.wireProvider,
           primaryProvider: resolution.resolvedPrimaryProvider,
-          model: resolvedModel,
-          fallbackUsed: candidate.provider !== resolution.resolvedPrimaryProvider,
+          model: resolvedLabelModel,
+          fallbackUsed:
+            candidate.wireProvider !== resolution.resolvedPrimaryProvider ||
+            candidate.source === 'custom-key',
           recoveredNonStreaming,
           attempts: [...resolution.skippedAttempts, ...executedAttempts],
         };
@@ -3830,11 +4088,11 @@ async function startServer() {
         lastErrorStatus = classified.statusCode;
         lastErrorMessage = classified.message;
         if (classified.outcome === 'quota') {
-          markServerProviderQuotaCooldown(candidate.provider, classified.message);
+          markServerProviderQuotaCooldown(candidate.cooldownKey, classified.message);
         }
         executedAttempts.push({
-          provider: candidate.provider,
-          model: candidate.model,
+          provider: candidate.wireProvider,
+          model: candidate.label ? `${candidate.label} (${candidate.model})` : candidate.model,
           ok: false,
           outcome: classified.outcome,
           statusCode: classified.statusCode,
@@ -3845,9 +4103,9 @@ async function startServer() {
           const nextCand = candidates[idx + 1];
           writeNdjsonEvent({
             type: 'fallback',
-            fromProvider: candidate.provider,
-            toProvider: nextCand.provider,
-            toModel: nextCand.model,
+            fromProvider: candidate.wireProvider,
+            toProvider: nextCand.wireProvider,
+            toModel: nextCand.label ? `${nextCand.label} (${nextCand.model})` : nextCand.model,
             reason: classified.message,
           });
         }
@@ -3913,7 +4171,113 @@ async function startServer() {
       provider = 'gemini',
       apiKey,
       model = '',
+      endpointUrl = '',
     } = body;
+
+    if (provider === 'openai-compatible') {
+      const cleanEndpoint = sanitizeCustomOpenAiEndpoint(endpointUrl);
+      const customKey =
+        typeof apiKey === 'string' && isUsableApiKeyString(apiKey) ? apiKey.trim() : '';
+      if (!cleanEndpoint || !customKey) {
+        res.json({
+          provider: 'openai-compatible',
+          status: 'error',
+          valid: false,
+          source: 'custom',
+          message: !cleanEndpoint
+            ? 'Valid public HTTPS OpenAI-compatible base URL is required.'
+            : 'API key is required.',
+        });
+        return;
+      }
+      const started = Date.now();
+      try {
+        const probeRes = await fetchWithTimeout(
+          resolveOpenAiModelsUrl(cleanEndpoint),
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${customKey}` },
+          },
+          15000
+        );
+        const latencyMs = Date.now() - started;
+        if (probeRes.ok) {
+          res.json({
+            provider: 'openai-compatible',
+            status: 'valid',
+            valid: true,
+            source: 'custom',
+            model: typeof model === 'string' ? model.trim() : '',
+            latencyMs,
+            message: 'Custom OpenAI-compatible endpoint reachable & key verified',
+          });
+          return;
+        }
+        if (probeRes.status === 401 || probeRes.status === 403) {
+          res.json({
+            provider: 'openai-compatible',
+            status: 'error',
+            valid: false,
+            source: 'custom',
+            latencyMs,
+            message: `Authentication rejected (${probeRes.status})`,
+          });
+          return;
+        }
+        // Some custom endpoints don't expose GET /models; try minimal chat/completions ping
+        const chatRes = await fetchWithTimeout(
+          resolveOpenAiChatCompletionsUrl(cleanEndpoint),
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${customKey}`,
+            },
+            body: JSON.stringify({
+              model: typeof model === 'string' && model.trim() ? model.trim() : 'gpt-4o-mini',
+              messages: [{ role: 'user', content: 'ping' }],
+              max_tokens: 1,
+            }),
+          },
+          15000
+        );
+        const chatLatency = Date.now() - started;
+        if (!chatRes.ok) {
+          const errData = await chatRes.json().catch(() => ({}));
+          const msg = errData?.error?.message || `Endpoint returned HTTP ${chatRes.status}`;
+          res.json({
+            provider: 'openai-compatible',
+            status: 'error',
+            valid: false,
+            source: 'custom',
+            latencyMs: chatLatency,
+            message: msg,
+          });
+          return;
+        }
+        res.json({
+          provider: 'openai-compatible',
+          status: 'valid',
+          valid: true,
+          source: 'custom',
+          model: typeof model === 'string' ? model.trim() : '',
+          latencyMs: chatLatency,
+          message: 'Custom OpenAI-compatible chat endpoint verified',
+        });
+        return;
+      } catch (err: unknown) {
+        res.json({
+          provider: 'openai-compatible',
+          status: 'error',
+          valid: false,
+          source: 'custom',
+          latencyMs: Date.now() - started,
+          message: err instanceof Error ? err.message : 'Unable to reach custom endpoint',
+        });
+        return;
+      }
+    }
+
     const selectedProvider: AiProvider =
       typeof provider === 'string' && VALID_AI_PROVIDERS.has(provider as AiProvider)
         ? (provider as AiProvider)
@@ -4862,6 +5226,7 @@ async function startServer() {
       caller,
       apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
       providerKeys: body.providerKeys,
+      customApiKeys: body.customApiKeys,
       enabledProviders: body.enabledProviders,
       models: body.models,
       autoFallback: body.autoFallback !== false,
@@ -4929,13 +5294,15 @@ async function startServer() {
         }
 
         const endpoint =
-          candidate.provider === 'groq'
-            ? 'https://api.groq.com/openai/v1/chat/completions'
-            : candidate.provider === 'cerebras'
-              ? 'https://api.cerebras.ai/v1/chat/completions'
-              : candidate.provider === 'deepseek'
-                ? 'https://api.deepseek.com/chat/completions'
-                : 'https://openrouter.ai/api/v1/chat/completions';
+          candidate.provider === 'openai-compatible' && candidate.endpointUrl
+            ? resolveOpenAiChatCompletionsUrl(candidate.endpointUrl)
+            : candidate.provider === 'groq'
+              ? 'https://api.groq.com/openai/v1/chat/completions'
+              : candidate.provider === 'cerebras'
+                ? 'https://api.cerebras.ai/v1/chat/completions'
+                : candidate.provider === 'deepseek'
+                  ? 'https://api.deepseek.com/chat/completions'
+                  : 'https://openrouter.ai/api/v1/chat/completions';
         const resp = await fetchWithTimeout(
           endpoint,
           {
@@ -4956,14 +5323,14 @@ async function startServer() {
           30000
         );
         if (!resp.ok) {
-          throw new Error(`${candidate.provider} returned HTTP ${resp.status}`);
+          throw new Error(`${candidate.label || candidate.provider} returned HTTP ${resp.status}`);
         }
         const json = (await resp.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
         };
         const text = (json.choices?.[0]?.message?.content || '').trim();
-        if (!text) throw new Error(`${candidate.provider} returned empty text.`);
-        res.json({ ok: true, action, resultText: text, provider: candidate.provider, model: candidate.model });
+        if (!text) throw new Error(`${candidate.label || candidate.provider} returned empty text.`);
+        res.json({ ok: true, action, resultText: text, provider: candidate.wireProvider, model: candidate.model });
         return;
       } catch (err) {
         if (candidate === resolution.candidates[resolution.candidates.length - 1]) {
@@ -5024,6 +5391,7 @@ async function startServer() {
       caller,
       apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
       providerKeys: body.providerKeys,
+      customApiKeys: body.customApiKeys,
       enabledProviders: body.enabledProviders,
       models: body.models,
       autoFallback: body.autoFallback !== false,
@@ -5092,13 +5460,15 @@ async function startServer() {
         }
 
         const endpoint =
-          candidate.provider === 'groq'
-            ? 'https://api.groq.com/openai/v1/chat/completions'
-            : candidate.provider === 'cerebras'
-              ? 'https://api.cerebras.ai/v1/chat/completions'
-              : candidate.provider === 'deepseek'
-                ? 'https://api.deepseek.com/chat/completions'
-                : 'https://openrouter.ai/api/v1/chat/completions';
+          candidate.provider === 'openai-compatible' && candidate.endpointUrl
+            ? resolveOpenAiChatCompletionsUrl(candidate.endpointUrl)
+            : candidate.provider === 'groq'
+              ? 'https://api.groq.com/openai/v1/chat/completions'
+              : candidate.provider === 'cerebras'
+                ? 'https://api.cerebras.ai/v1/chat/completions'
+                : candidate.provider === 'deepseek'
+                  ? 'https://api.deepseek.com/chat/completions'
+                  : 'https://openrouter.ai/api/v1/chat/completions';
         const resp = await fetchWithTimeout(
           endpoint,
           {
@@ -5119,14 +5489,14 @@ async function startServer() {
           30000
         );
         if (!resp.ok) {
-          throw new Error(`${candidate.provider} returned HTTP ${resp.status}`);
+          throw new Error(`${candidate.label || candidate.provider} returned HTTP ${resp.status}`);
         }
         const json = (await resp.json()) as {
           choices?: Array<{ message?: { content?: string } }>;
         };
         const text = (json.choices?.[0]?.message?.content || '').trim();
-        if (!text) throw new Error(`${candidate.provider} returned empty text.`);
-        res.json({ ok: true, action, resultText: text, provider: candidate.provider, model: candidate.model });
+        if (!text) throw new Error(`${candidate.label || candidate.provider} returned empty text.`);
+        res.json({ ok: true, action, resultText: text, provider: candidate.wireProvider, model: candidate.model });
         return;
       } catch (err) {
         if (candidate === resolution.candidates[resolution.candidates.length - 1]) {

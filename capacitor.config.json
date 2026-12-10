@@ -1,0 +1,16 @@
+{
+  "appId": "com.nexora.builder",
+  "appName": "NEXORA",
+  "webDir": "www",
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true
+  },
+  "plugins": {
+    "GoogleAuth": {
+      "scopes": ["profile", "email"],
+      "serverClientId": "542843579529-n31j1bhto4a3k44027k9j2aahoun6lr5.apps.googleusercontent.com",
+      "forceCodeForRefreshToken": true
+    }
+  }
+}
